@@ -60,6 +60,31 @@ def test_is_background_review_truthy_only_for_review():
             reset_current_write_origin(token)
 
 
+def test_is_autonomous_skill_maintenance_for_background_and_curator():
+    from tools.skill_provenance import (
+        BACKGROUND_REVIEW,
+        CURATOR_REVIEW,
+        is_autonomous_skill_maintenance,
+        reset_current_write_origin,
+        set_current_write_origin,
+    )
+    for origin, expected in (
+        ("foreground", False),
+        ("assistant_tool", False),
+        ("random_other_value", False),
+        (BACKGROUND_REVIEW, True),
+        (CURATOR_REVIEW, True),
+    ):
+        token = set_current_write_origin(origin)
+        try:
+            assert is_autonomous_skill_maintenance() is expected, (
+                "is_autonomous_skill_maintenance() wrong for "
+                f"origin={origin!r}"
+            )
+        finally:
+            reset_current_write_origin(token)
+
+
 def test_empty_origin_falls_back_to_foreground():
     from tools.skill_provenance import (
         set_current_write_origin,

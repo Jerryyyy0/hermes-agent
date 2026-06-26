@@ -479,7 +479,7 @@ def forget(skill_name: str) -> None:
 # Archive / restore
 # ---------------------------------------------------------------------------
 
-def archive_skill(skill_name: str) -> Tuple[bool, str]:
+def archive_skill(skill_name: str, source: str = "") -> Tuple[bool, str]:
     """Move an agent-created skill directory to ~/.hermes/skills/.archive/.
 
     Returns (ok, message). Never archives bundled or hub skills — callers are
@@ -487,6 +487,19 @@ def archive_skill(skill_name: str) -> Tuple[bool, str]:
     """
     if not is_agent_created(skill_name):
         return False, f"skill '{skill_name}' is bundled or hub-installed; never archive"
+
+    try:
+        from hermes_cli.plugins import get_pre_skill_lifecycle_block_message
+
+        block_msg = get_pre_skill_lifecycle_block_message(
+            lifecycle_action="archive",
+            skill_name=skill_name,
+            source=source or "skill_usage.archive_skill",
+        )
+        if block_msg:
+            return False, block_msg
+    except Exception:
+        pass
 
     skill_dir = _find_skill_dir(skill_name)
     if skill_dir is None:

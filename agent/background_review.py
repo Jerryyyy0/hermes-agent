@@ -566,6 +566,23 @@ def spawn_background_review_thread(
     else:
         prompt = getattr(agent, "_SKILL_REVIEW_PROMPT", _SKILL_REVIEW_PROMPT)
 
+    try:
+        from agent.skill_utils import get_no_self_improve_skill_names
+
+        blocked = sorted(get_no_self_improve_skill_names())
+    except Exception:
+        blocked = []
+    if blocked:
+        blocked_list = ", ".join(blocked)
+        prompt += (
+            "\n\nProtected skills (from skills.no_self_improve): "
+            f"{blocked_list}\n"
+            "Do NOT modify these skills via any route. That includes "
+            "skill_manage and all bypass paths (terminal commands, direct file "
+            "writes/patches, scripts, or filesystem moves/removals under "
+            "~/.hermes/skills/<skill>)."
+        )
+
     def _target() -> None:
         _run_review_in_thread(agent, messages_snapshot, prompt)
 

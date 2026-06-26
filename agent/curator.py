@@ -271,6 +271,18 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
         name = row["name"]
         if row.get("pinned"):
             continue
+        try:
+            from hermes_cli.plugins import get_pre_skill_lifecycle_block_message
+
+            _block = get_pre_skill_lifecycle_block_message(
+                lifecycle_action="auto_transition",
+                skill_name=name,
+                source="curator.apply_automatic_transitions",
+            )
+            if _block:
+                continue
+        except Exception:
+            pass
 
         last_activity = _parse_iso(row.get("last_activity_at"))
         # If never active, treat created_at as the anchor so new skills don't
@@ -282,7 +294,7 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> Dict[str, int
         current = row.get("state", _u.STATE_ACTIVE)
 
         if anchor <= archive_cutoff and current != _u.STATE_ARCHIVED:
-            ok, _msg = _u.archive_skill(name)
+            ok, _msg = _u.archive_skill(name, source="curator.apply_automatic_transitions")
             if ok:
                 counts["archived"] += 1
         elif anchor <= stale_cutoff and current == _u.STATE_ACTIVE:
@@ -356,7 +368,10 @@ CURATOR_REVIEW_PROMPT = (
     "a distinct trigger'. Pairwise distinctness is the wrong bar. The "
     "right bar is: 'would a human maintainer write this as N separate "
     "skills, or as one skill with N labeled subsections?' When the "
-    "answer is the latter, merge.\n\n"
+    "answer is the latter, merge.\n"
+    "6. DO NOT modify skills shown as locked_by_config=yes. For locked "
+    "skills, do not mutate via skill_manage, terminal, scripts, or any "
+    "direct filesystem operation.\n\n"
     "How to work — not optional:\n"
     "1. Scan the full candidate list. Identify PREFIX CLUSTERS (skills "
     "sharing a first word or domain keyword). Examples you are likely "
@@ -388,9 +403,8 @@ CURATOR_REVIEW_PROMPT = (
     "copied and modified\n"
     "      • `scripts/<name>.<ext>` for statically re-runnable actions "
     "(verification scripts, fixture generators, probes)\n"
-    "      Then archive the old sibling. Use `terminal` with `mkdir -p "
-    "~/.hermes/skills/<umbrella>/references/ && mv ... <umbrella>/"
-    "references/<topic>.md` (or templates/ / scripts/).\n"
+    "      Then archive the old sibling. Use skill_manage(action=write_file) "
+    "to add support files under references/templates/scripts.\n"
     "4. Also flag skills whose NAME is too narrow (contains a PR number, "
     "a feature codename, a specific error string, an 'audit' / "
     "'diagnosis' / 'salvage' session artifact). These almost always "
@@ -410,8 +424,9 @@ CURATOR_REVIEW_PROMPT = (
     "skill, or `absorbed_into=\"\"` when you're truly pruning with no "
     "forwarding target. This drives cron-job skill-reference migration — "
     "guessing from your YAML summary after the fact is fragile.\n"
-    "  - terminal                       — mv a sibling into the archive "
-    "OR move its content into a support subfile\n\n"
+    "  - terminal                       — DO NOT use terminal to mutate skill "
+    "directories/files. Terminal-based moves/deletes/rewrites under "
+    "~/.hermes/skills are forbidden.\n\n"
     "'keep' is a legitimate decision ONLY when the skill is already a "
     "class-level umbrella and none of the proposed merges would improve "
     "discoverability. 'This is narrow but distinct from its siblings' "
@@ -1351,12 +1366,26 @@ def _render_candidate_list() -> str:
     rows = skill_usage.agent_created_report()
     if not rows:
         return "No agent-created skills to review."
+    try:
+        from agent.skill_utils import get_no_self_improve_skill_names
+
+        blocked = get_no_self_improve_skill_names()
+    except Exception:
+        blocked = set()
     lines = [f"Agent-created skills ({len(rows)}):\n"]
+    if blocked:
+        lines.append(
+            "Protected skills from skills.no_self_improve: "
+            + ", ".join(sorted(blocked))
+        )
+        lines.append("")
     for r in rows:
+        locked = "yes" if r["name"] in blocked else "no"
         lines.append(
             f"- {r['name']}  "
             f"state={r['state']}  "
             f"pinned={'yes' if r.get('pinned') else 'no'}  "
+            f"locked_by_config={locked}  "
             f"activity={r.get('activity_count', 0)}  "
             f"use={r.get('use_count', 0)}  "
             f"view={r.get('view_count', 0)}  "
@@ -1705,6 +1734,8 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
             skip_context_files=True,
             skip_memory=True,
         )
+        review_agent._memory_write_origin = "curator"
+        review_agent._memory_write_context = "curator"
         # Disable recursive nudges — the curator must never spawn its own review.
         review_agent._memory_nudge_interval = 0
         review_agent._skill_nudge_interval = 0

@@ -208,6 +208,35 @@ def test_pinned_skill_is_never_touched(curator_env):
     assert rec["pinned"] is True
 
 
+def test_auto_transition_hook_can_skip_skill(curator_env, monkeypatch):
+    c = curator_env["curator"]
+    u = curator_env["usage"]
+    skills_dir = curator_env["home"] / "skills"
+    _write_skill(skills_dir, "blocked-skill")
+
+    super_old = (datetime.now(timezone.utc) - timedelta(days=365)).isoformat()
+    data = u.load_usage()
+    data["blocked-skill"] = u._empty_record()
+    data["blocked-skill"]["created_by"] = "agent"
+    data["blocked-skill"]["last_used_at"] = super_old
+    data["blocked-skill"]["created_at"] = super_old
+    u.save_usage(data)
+
+    monkeypatch.setattr(
+        "hermes_cli.plugins.get_pre_skill_lifecycle_block_message",
+        lambda **kwargs: "blocked"
+        if kwargs.get("skill_name") == "blocked-skill"
+        and kwargs.get("lifecycle_action") == "auto_transition"
+        else None,
+    )
+
+    counts = c.apply_automatic_transitions()
+    assert counts["archived"] == 0
+    assert counts["marked_stale"] == 0
+    assert (skills_dir / "blocked-skill" / "SKILL.md").exists()
+    assert u.get_record("blocked-skill")["state"] == "active"
+
+
 def test_stale_skill_reactivates_on_recent_use(curator_env):
     c = curator_env["curator"]
     u = curator_env["usage"]

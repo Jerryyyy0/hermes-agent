@@ -43,6 +43,11 @@ _write_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
 # run_agent.py's AIAgent._memory_write_origin override in
 # _spawn_background_review().
 BACKGROUND_REVIEW = "background_review"
+CURATOR_REVIEW = "curator"
+AUTONOMOUS_SKILL_MAINTENANCE_ORIGINS = frozenset({
+    BACKGROUND_REVIEW,
+    CURATOR_REVIEW,
+})
 
 
 def set_current_write_origin(origin: str) -> contextvars.Token[str]:
@@ -76,3 +81,12 @@ def is_background_review() -> bool:
     """Convenience: True iff the current write origin is the background
     review fork."""
     return get_current_write_origin() == BACKGROUND_REVIEW
+
+
+def is_autonomous_skill_maintenance() -> bool:
+    """True for background maintenance that should not mutate locked skills.
+
+    Foreground user-directed turns intentionally return False so explicit user
+    requests can still edit skills listed in ``skills.no_self_improve``.
+    """
+    return get_current_write_origin() in AUTONOMOUS_SKILL_MAINTENANCE_ORIGINS

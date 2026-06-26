@@ -165,6 +165,11 @@ VALID_HOOKS: Set[str] = {
     #   choice: "once" | "session" | "always" | "deny" | "timeout"
     "pre_approval_request",
     "post_approval_response",
+    # Skill lifecycle policy hook. Fired before archive/restore/delete style
+    # lifecycle transitions. Plugins may veto with:
+    #   {"action":"block","message":"..."}
+    # Kwargs: lifecycle_action, skill_name, source
+    "pre_skill_lifecycle_action",
 }
 
 ENTRY_POINTS_GROUP = "hermes_agent.plugins"
@@ -926,6 +931,18 @@ class PluginManager:
                 self._load_plugin(manifest)
                 continue
 
+            # Temporary policy default: ship ``skill-policy`` as a bundled
+            # standalone plugin that auto-loads without requiring explicit
+            # plugins.enabled opt-in. This keeps autonomous-skill protections
+            # active out of the box.
+            if (
+                manifest.source == "bundled"
+                and manifest.kind == "standalone"
+                and (lookup_key == "skill-policy" or manifest.name == "skill-policy")
+            ):
+                self._load_plugin(manifest)
+                continue
+
             # Everything else (standalone, user-installed backends,
             # entry-point plugins) is opt-in via plugins.enabled.
             # Accept both the path-derived key and the legacy bare name
@@ -1466,6 +1483,33 @@ def get_pre_tool_call_block_message(
         if isinstance(message, str) and message:
             return message
 
+    return None
+
+
+def get_pre_skill_lifecycle_block_message(
+    lifecycle_action: str,
+    skill_name: str,
+    source: str = "",
+) -> Optional[str]:
+    """Check lifecycle hooks for a blocking directive.
+
+    Used by skill-lifecycle code paths that are not normal tool calls (for
+    example curator auto-archive), so policy plugins can still veto actions.
+    """
+    hook_results = invoke_hook(
+        "pre_skill_lifecycle_action",
+        lifecycle_action=lifecycle_action,
+        skill_name=skill_name,
+        source=source,
+    )
+    for result in hook_results:
+        if not isinstance(result, dict):
+            continue
+        if result.get("action") != "block":
+            continue
+        message = result.get("message")
+        if isinstance(message, str) and message:
+            return message
     return None
 
 

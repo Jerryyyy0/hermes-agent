@@ -160,6 +160,36 @@ def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
     return _normalize_string_set(skills_cfg.get("disabled"))
 
 
+def get_no_self_improve_skill_names() -> Set[str]:
+    """Read no-self-improve skill names from config.yaml.
+
+    Returns a normalized set from ``skills.no_self_improve``. Any malformed
+    values are treated as empty to keep this helper fail-open.
+    """
+    config_path = get_config_path()
+    if not config_path.exists():
+        return set()
+    try:
+        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("Could not read skill config %s: %s", config_path, e)
+        return set()
+    if not isinstance(parsed, dict):
+        return set()
+
+    skills_cfg = parsed.get("skills")
+    if not isinstance(skills_cfg, dict):
+        return set()
+    raw = skills_cfg.get("no_self_improve")
+    if raw is None:
+        return set()
+    if isinstance(raw, (list, tuple, set)):
+        return _normalize_string_set(raw)
+    if isinstance(raw, str):
+        return _normalize_string_set([raw])
+    return set()
+
+
 def _normalize_string_set(values) -> Set[str]:
     if values is None:
         return set()

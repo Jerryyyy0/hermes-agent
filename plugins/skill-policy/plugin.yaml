@@ -1,0 +1,7 @@
+name: skill-policy
+version: 1.0.0
+description: "Policy hooks for protected skills listed in skills.no_self_improve."
+author: "NousResearch"
+hooks:
+  - pre_tool_call
+  - pre_skill_lifecycle_action

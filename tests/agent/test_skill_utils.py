@@ -1,6 +1,8 @@
-"""Tests for agent/skill_utils.py — extract_skill_conditions metadata handling."""
+"""Tests for agent/skill_utils.py helpers."""
 
-from agent.skill_utils import extract_skill_conditions
+from pathlib import Path
+
+from agent.skill_utils import extract_skill_conditions, get_no_self_improve_skill_names
 
 
 def test_metadata_as_dict_with_hermes():
@@ -56,3 +58,33 @@ def test_metadata_missing_entirely():
         "fallback_for_tools": [],
         "requires_tools": [],
     }
+
+
+def test_get_no_self_improve_skill_names_from_config(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text(
+        "skills:\n"
+        "  no_self_improve:\n"
+        "    - alpha\n"
+        "    - beta\n",
+        encoding="utf-8",
+    )
+
+    assert get_no_self_improve_skill_names() == {"alpha", "beta"}
+
+
+def test_get_no_self_improve_skill_names_invalid_shape(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text(
+        "skills:\n"
+        "  no_self_improve: 123\n",
+        encoding="utf-8",
+    )
+
+    assert get_no_self_improve_skill_names() == set()

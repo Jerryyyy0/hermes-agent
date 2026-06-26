@@ -2,6 +2,20 @@
 
 Instructions for AI coding assistants and developers working on the hermes-agent codebase.
 
+## Fork Sync Constraint (Conflict Minimization)
+
+This repository is a fork and regularly pulls updates from upstream. To keep
+future sync conflicts as low as possible:
+
+1. Prefer hook/plugin-based extensions over direct core-code edits.
+2. If a capability is missing, first extend generic hook/plugin surfaces, and
+   avoid hardcoding project-specific behavior into core files.
+3. Only modify core files when there is no practical hook/plugin path.
+4. When core edits are unavoidable, keep diffs minimal and localized, and avoid
+   broad refactors unrelated to the required change.
+5. Preserve upstream structure and naming conventions unless the change
+   explicitly requires deviation.
+
 ## Development Environment
 
 ```bash

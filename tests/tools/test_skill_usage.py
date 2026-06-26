@@ -593,6 +593,22 @@ def test_restore_refuses_to_shadow_bundled_skill(skills_home):
     assert "bundled" in msg.lower() or "shadow" in msg.lower()
 
 
+def test_archive_respects_lifecycle_hook_block(skills_home, monkeypatch):
+    from tools.skill_usage import archive_skill
+
+    skills_dir = skills_home / "skills"
+    _write_skill(skills_dir, "locked")
+    monkeypatch.setattr(
+        "hermes_cli.plugins.get_pre_skill_lifecycle_block_message",
+        lambda **_: "blocked by policy",
+    )
+
+    ok, msg = archive_skill("locked")
+    assert ok is False
+    assert "blocked by policy" in msg
+    assert (skills_dir / "locked" / "SKILL.md").exists()
+
+
 def test_end_to_end_no_code_path_mutates_bundled_skill(skills_home):
     """The combined guarantee: no curator code path can archive, mark stale,
     set-state, or persist telemetry for a bundled or hub-installed skill."""

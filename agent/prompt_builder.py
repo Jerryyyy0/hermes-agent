@@ -20,6 +20,7 @@ from agent.skill_utils import (
     extract_skill_description,
     get_all_skills_dirs,
     get_disabled_skill_names,
+    get_no_self_improve_skill_names,
     iter_skill_index_files,
     parse_frontmatter,
     skill_matches_platform,
@@ -1028,6 +1029,7 @@ def build_skills_system_prompt(
         or ""
     )
     disabled = get_disabled_skill_names()
+    blocked_no_self_improve = get_no_self_improve_skill_names()
     cache_key = (
         str(skills_dir.resolve()),
         tuple(str(d) for d in external_dirs),
@@ -1035,6 +1037,7 @@ def build_skills_system_prompt(
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint,
         tuple(sorted(disabled)),
+        tuple(sorted(blocked_no_self_improve)),
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1210,6 +1213,17 @@ def build_skills_system_prompt(
             "After difficult/iterative tasks, offer to save as a skill. "
             "If a skill you loaded was missing steps, had wrong commands, or needed "
             "pitfalls you discovered, update it before finishing.\n"
+        )
+        if blocked_no_self_improve:
+            result += (
+                "Skills listed in `skills.no_self_improve` are protected from "
+                "autonomous self-improvement and curator maintenance. Foreground "
+                "edits are allowed when the current user explicitly asks you to "
+                "modify them: "
+                + ", ".join(sorted(blocked_no_self_improve))
+                + ".\n"
+            )
+        result += (
             "\n"
             "<available_skills>\n"
             + "\n".join(index_lines) + "\n"

@@ -1089,6 +1089,47 @@ class TestBuildSkillsSystemPromptConditional:
         result = build_skills_system_prompt()
         assert "duckduckgo" in result
 
+    def test_no_self_improve_changes_prompt_cache_key(self, monkeypatch, tmp_path):
+        """Changing skills.no_self_improve must invalidate skills prompt cache."""
+        def _protected_line(text: str) -> str:
+            for line in text.splitlines():
+                if "Skills listed in `skills.no_self_improve`" in line:
+                    return line
+            return ""
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill_dir = tmp_path / "skills" / "general" / "alpha"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: Alpha skill\n---\n", encoding="utf-8"
+        )
+
+        (tmp_path / "config.yaml").write_text(
+            "skills:\n  no_self_improve: [alpha]\n", encoding="utf-8"
+        )
+        result_a = build_skills_system_prompt(
+            available_tools=set(),
+            available_toolsets=set(),
+        )
+        assert "alpha" in result_a
+        assert "skills.no_self_improve" in result_a
+        line_a = _protected_line(result_a)
+        assert "alpha" in line_a
+        assert "beta" not in line_a
+
+        (tmp_path / "config.yaml").write_text(
+            "skills:\n  no_self_improve: [beta]\n", encoding="utf-8"
+        )
+        result_b = build_skills_system_prompt(
+            available_tools=set(),
+            available_toolsets=set(),
+        )
+        assert "skills.no_self_improve" in result_b
+        line_b = _protected_line(result_b)
+        assert "beta" in line_b
+        assert "alpha" not in line_b
+        assert line_a != line_b
+
     def test_null_metadata_does_not_crash(self, monkeypatch, tmp_path):
         """Regression: metadata key present but null should not AttributeError."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
