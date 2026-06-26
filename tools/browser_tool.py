@@ -114,10 +114,26 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _zhiling_env(name: str, default: str = "") -> str:
+    value = os.getenv(name)
+    if value:
+        return value
+    raw_terminal_env = os.getenv("TERMINAL_DOCKER_ENV", "")
+    if raw_terminal_env:
+        try:
+            parsed = json.loads(raw_terminal_env)
+            value = parsed.get(name) if isinstance(parsed, dict) else None
+            if value:
+                return str(value)
+        except Exception:
+            pass
+    return default
+
+
 
 
 def _zhiling_extension_rpc(method: str, params: Optional[dict] = None, timeout_ms: int = 15000) -> Optional[dict]:
-    runtime_url = os.getenv("BROWSER_RUNTIME_URL", "").rstrip("/")
+    runtime_url = _zhiling_env("BROWSER_RUNTIME_URL").rstrip("/")
     if not runtime_url:
         return None
     username = _zhiling_runtime_username() if "_zhiling_runtime_username" in globals() else (os.getenv("ZHILING_USER_ID") or os.getenv("OPENVIKING_USER") or "default")
@@ -142,16 +158,16 @@ def _zhiling_extension_rpc(method: str, params: Optional[dict] = None, timeout_m
 # desktop through the browser-runtime RPC endpoint; older snapshot mode is kept
 # only for already-patched deployments that still expose the legacy API.
 def _zhiling_runtime_enabled() -> bool:
-    mode = os.getenv("BROWSER_SESSION_MODE", os.getenv("BROWSER_PREVIEW_MODE", "")).strip().lower()
-    return mode in {"kasmvnc", "snapshot"} and bool(os.getenv("BROWSER_RUNTIME_URL"))
+    mode = _zhiling_env("BROWSER_SESSION_MODE", _zhiling_env("BROWSER_PREVIEW_MODE")).strip().lower()
+    return mode in {"kasmvnc", "snapshot"} and bool(_zhiling_env("BROWSER_RUNTIME_URL"))
 
 
 def _zhiling_kasmvnc_enabled() -> bool:
-    return os.getenv("BROWSER_SESSION_MODE", "").strip().lower() == "kasmvnc" and bool(os.getenv("BROWSER_RUNTIME_URL"))
+    return _zhiling_env("BROWSER_SESSION_MODE").strip().lower() == "kasmvnc" and bool(_zhiling_env("BROWSER_RUNTIME_URL"))
 
 
 def _zhiling_runtime_username() -> str:
-    value = os.getenv("ZHILING_USER_ID") or os.getenv("OPENVIKING_USER") or os.getenv("USER") or "default"
+    value = _zhiling_env("ZHILING_USER_ID") or _zhiling_env("OPENVIKING_USER") or _zhiling_env("USER") or "default"
     if value.startswith("user-"):
         value = value[5:]
     return re.sub(r"[^A-Za-z0-9_.-]", "_", value)[:96] or "default"
@@ -162,7 +178,7 @@ def _zhiling_runtime_token(username: str, action: str, ttl: int = 120) -> str:
     import hashlib
     import hmac
 
-    secret = os.getenv("BROWSER_RUNTIME_TOKEN_SECRET") or os.getenv("INSTANCE_TOKEN_SECRET") or ""
+    secret = _zhiling_env("BROWSER_RUNTIME_TOKEN_SECRET") or _zhiling_env("INSTANCE_TOKEN_SECRET") or ""
     if not secret:
         return ""
     payload = {
@@ -178,7 +194,7 @@ def _zhiling_runtime_token(username: str, action: str, ttl: int = 120) -> str:
 
 
 def _zhiling_runtime_request(method: str, path: str, action: str, payload: Optional[dict] = None) -> dict:
-    base = os.getenv("BROWSER_RUNTIME_URL", "").rstrip("/")
+    base = _zhiling_env("BROWSER_RUNTIME_URL").rstrip("/")
     username = _zhiling_runtime_username()
     token = _zhiling_runtime_token(username, action)
     url = f"{base}{path}"
@@ -218,6 +234,18 @@ def _zhiling_runtime_wait_if_takeover(timeout_sec: int = 1800) -> dict:
         "error": "Browser is still under human takeover; cancel takeover to let the agent continue.",
         "takeover": (last_status.get("takeover") if isinstance(last_status, dict) else None),
     }
+
+
+def _zhiling_runtime_wait_before_browser_command(command: str) -> Optional[dict]:
+    if not _zhiling_env("BROWSER_RUNTIME_URL"):
+        return None
+    result = _zhiling_runtime_wait_if_takeover()
+    if result.get("success"):
+        return None
+    if result.get("takeover"):
+        return result
+    logger.warning("browser takeover status check failed before %s: %s", command, result.get("error") or result)
+    return None
 
 
 def _zhiling_runtime_format_snapshot(status: dict) -> tuple[str, int]:
@@ -325,12 +353,12 @@ def _zhiling_runtime_capture_screenshot(screenshot_path) -> dict:
 # Zhiling Playwright browser-runtime backend. When enabled, browser tools drive
 # the same Chromium/Playwright session that /browser-snapshot/ renders.
 def _zhiling_browser_runtime_enabled() -> bool:
-    mode = os.getenv("BROWSER_SESSION_MODE", os.getenv("BROWSER_PREVIEW_MODE", "")).strip().lower()
-    return bool(os.getenv("BROWSER_RUNTIME_URL", "").strip()) and mode in {"kasmvnc", "snapshot"}
+    mode = _zhiling_env("BROWSER_SESSION_MODE", _zhiling_env("BROWSER_PREVIEW_MODE")).strip().lower()
+    return bool(_zhiling_env("BROWSER_RUNTIME_URL").strip()) and mode in {"kasmvnc", "snapshot"}
 
 
 def _zhiling_browser_username() -> str:
-    raw = (os.getenv("CAMOFOX_USER_ID") or os.getenv("ZHILING_USER_ID") or os.getenv("USER") or "default").strip()
+    raw = (_zhiling_env("CAMOFOX_USER_ID") or _zhiling_env("ZHILING_USER_ID") or _zhiling_env("USER") or "default").strip()
     if raw.startswith("user-"):
         raw = raw[5:]
     return raw
@@ -340,7 +368,7 @@ def _zhiling_browser_token(username: str, action: str, ttl: int = 120) -> str:
     import base64
     import hashlib
     import hmac
-    secret = (os.getenv("BROWSER_RUNTIME_TOKEN_SECRET") or os.getenv("ZHILING_INSTANCE_TOKEN") or "").encode("utf-8")
+    secret = (_zhiling_env("BROWSER_RUNTIME_TOKEN_SECRET") or _zhiling_env("ZHILING_INSTANCE_TOKEN") or "").encode("utf-8")
     if not secret:
         return ""
     payload = json.dumps(
@@ -359,7 +387,7 @@ def _zhiling_browser_request(
     payload: Optional[dict] = None,
     timeout: int = 60,
 ):
-    base = os.getenv("BROWSER_RUNTIME_URL", "http://zhiling-browser-runtime:9390").rstrip("/")
+    base = _zhiling_env("BROWSER_RUNTIME_URL", "http://zhiling-browser-runtime:9390").rstrip("/")
     username = _zhiling_browser_username()
     token = _zhiling_browser_token(username, action)
     sep = "&" if "?" in path else "?"
@@ -589,7 +617,7 @@ def _get_cdp_override() -> str:
     launcher and connect directly to the supplied Chrome DevTools Protocol
     endpoint.
     """
-    env_override = os.environ.get("BROWSER_CDP_URL", "").strip()
+    env_override = (_zhiling_env("BROWSER_CDP_URL") or _zhiling_env("PLAYWRIGHT_CDP_URL")).strip()
     if env_override:
         return _resolve_cdp_override(env_override)
 
@@ -2229,6 +2257,10 @@ def _run_browser_command(
     from tools.interrupt import is_interrupted
     if is_interrupted():
         return {"success": False, "error": "Interrupted"}
+
+    takeover_wait = _zhiling_runtime_wait_before_browser_command(command)
+    if takeover_wait is not None:
+        return takeover_wait
 
     # Get session info (creates Browserbase session with proxies if needed)
     try:
