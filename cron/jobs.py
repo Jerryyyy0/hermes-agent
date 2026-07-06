@@ -1281,7 +1281,14 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                     # Check if we've hit the repeat limit
                     if times is not None and times > 0 and completed >= times:
                         # Remove the job (limit reached)
-                        jobs.pop(i)
+                        # jobs.pop(i)
+                        # save_jobs(jobs)
+                        # return
+                        job["next_run_at"] = None
+                        job["enabled"] = False
+                        job["state"] = "completed"
+                        job["completed_at"] = now
+                        jobs[i] = job
                         save_jobs(jobs)
                         return
                 
