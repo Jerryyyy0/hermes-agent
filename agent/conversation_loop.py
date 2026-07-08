@@ -1159,6 +1159,19 @@ def run_conversation(
                 if env_var_enabled("HERMES_DUMP_REQUESTS"):
                     agent._dump_api_request_debug(api_kwargs, reason="preflight")
 
+                print(
+                    "[model_input] "
+                    f"session_id={agent.session_id or ''} "
+                    f"task_id={effective_task_id} "
+                    f"turn_id={turn_id} "
+                    f"api_request_id={api_request_id} "
+                    f"model={agent.model} "
+                    f"provider={agent.provider} "
+                    f"api_mode={agent.api_mode} "
+                    f"payload={api_kwargs!r}",
+                    flush=True,
+                )
+
                 # Always prefer the streaming path — even without stream
                 # consumers.  Streaming gives us fine-grained health
                 # checking (90s stale-stream detection, 60s read timeout)
