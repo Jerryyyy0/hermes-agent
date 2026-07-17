@@ -495,6 +495,8 @@ class AIAgent:
         checkpoint_max_total_size_mb: int = 500,
         checkpoint_max_file_size_mb: int = 10,
         pass_session_id: bool = False,
+        compression_in_place: bool | None = None,
+        compression_protect_first_n: int | None = None,
     ):
         """Forwarder — see ``agent.agent_init.init_agent``."""
         from agent.agent_init import init_agent
@@ -570,6 +572,8 @@ class AIAgent:
             checkpoint_max_total_size_mb=checkpoint_max_total_size_mb,
             checkpoint_max_file_size_mb=checkpoint_max_file_size_mb,
             pass_session_id=pass_session_id,
+            compression_in_place=compression_in_place,
+            compression_protect_first_n=compression_protect_first_n,
         )
 
     def _get_session_db_for_recall(self):

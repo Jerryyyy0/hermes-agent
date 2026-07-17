@@ -2830,6 +2830,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             platform="cron",
             session_id=_cron_session_id,
             session_db=_session_db,
+            # Cron work is autonomous and one-shot: preserve its durable id across
+            # compaction, and represent its initial instruction in the handoff
+            # summary rather than copying it as a fresh active user message.
+            compression_in_place=True,
+            compression_protect_first_n=0,
         )
         
         # Run the agent with an *inactivity*-based timeout: the job can run

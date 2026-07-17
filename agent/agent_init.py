@@ -235,6 +235,8 @@ def init_agent(
     checkpoint_max_total_size_mb: int = 500,
     checkpoint_max_file_size_mb: int = 10,
     pass_session_id: bool = False,
+    compression_in_place: bool | None = None,
+    compression_protect_first_n: int | None = None,
 ):
     """
     Initialize the AI Agent.
@@ -1447,6 +1449,11 @@ def init_agent(
     compression_protect_first = max(
         0, int(_compression_cfg.get("protect_first_n", 3))
     )
+    if compression_protect_first_n is not None:
+        try:
+            compression_protect_first = max(0, int(compression_protect_first_n))
+        except (TypeError, ValueError):
+            raise ValueError("compression_protect_first_n must be a non-negative integer")
     compression_abort_on_summary_failure = str(
         _compression_cfg.get("abort_on_summary_failure", False)
     ).lower() in {"true", "1", "yes"}
@@ -1455,9 +1462,13 @@ def init_agent(
     # parent_session_id chain, no `name #N` renumber). See #38763 and
     # agent/conversation_compression.py. Consumed by compress_context(), not the
     # compressor, so it rides on the agent.
-    compression_in_place = is_truthy_value(
+    configured_compression_in_place = is_truthy_value(
         _compression_cfg.get("in_place"), default=False
     )
+    if compression_in_place is None:
+        compression_in_place = configured_compression_in_place
+    else:
+        compression_in_place = bool(compression_in_place)
 
     # Read optional explicit context_length override for the auxiliary
     # compression model. Custom endpoints often cannot report this via

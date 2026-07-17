@@ -17,7 +17,7 @@ from unittest.mock import patch
 import pytest
 
 
-def _make_agent(session_db, session_id, *, in_place):
+def _make_agent(session_db, session_id, *, in_place, platform=None, protect_first_n=None):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
 
@@ -30,8 +30,10 @@ def _make_agent(session_db, session_id, *, in_place):
             session_id=session_id,
             skip_context_files=True,
             skip_memory=True,
+            platform=platform,
+            compression_in_place=in_place,
+            compression_protect_first_n=protect_first_n,
         )
-    agent.compression_in_place = in_place
     # Mock the compressor to return a deterministic shrunk transcript so the
     # test exercises the DB-mutation path, not summarization quality.
     def _fake_compress(messages, current_tokens=None, focus_topic=None, force=False):
@@ -123,6 +125,67 @@ class TestInPlaceCompaction:
             assert agent._last_compaction_in_place is True
             # Live transcript actually shrank.
             assert len(compressed) == 2
+
+    def test_cron_in_place_compaction_archives_initial_prompt(self):
+        """Cron compaction keeps one session id and removes the original task from live context."""
+        from hermes_state import SessionDB
+        from agent.conversation_compression import compress_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = SessionDB(db_path=Path(tmp) / "t.db")
+            sid = "cron_test_20260717_120000"
+            db.create_session(sid, "cron", model="test/model")
+            initial_prompt = "produce the scheduled report"
+            original = [
+                {"role": "user", "content": initial_prompt},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "historic-call", "function": {"name": "search", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "historic-call", "content": "historic result"},
+                {"role": "assistant", "content": "research complete"},
+            ]
+            db._insert_message_rows(db._conn, sid, original)
+
+            agent = _make_agent(
+                db,
+                sid,
+                in_place=True,
+                platform="cron",
+                protect_first_n=0,
+            )
+            assert agent.compression_in_place is True
+            assert agent.context_compressor.protect_first_n == 0
+
+            compacted, _ = compress_context(
+                agent,
+                original,
+                approx_tokens=100_000,
+                system_message="sys",
+            )
+
+            assert agent.session_id == sid
+            assert db._conn.execute(
+                "SELECT id FROM sessions WHERE parent_session_id = ?", (sid,)
+            ).fetchall() == []
+            active = db.get_messages_as_conversation(sid)
+            assert [message["content"] for message in active] == [
+                "[CONTEXT COMPACTION] summary of prior turns",
+                "recent reply",
+            ]
+            assert all(message.get("content") != initial_prompt for message in active)
+            assert all(message.get("tool_call_id") != "historic-call" for message in active)
+            assert all(
+                "historic-call" not in str(message.get("tool_calls") or [])
+                for message in active
+            )
+            archived = db.get_messages(sid, include_inactive=True)
+            assert any(message.get("content") == initial_prompt and not message["active"] for message in archived)
+            assert any(message.get("tool_call_id") == "historic-call" and not message["active"] for message in archived)
+            assert [message["content"] for message in compacted] == [
+                message["content"] for message in active
+            ]
 
     def test_in_place_alternation_preserved(self):
         """The compacted list must not introduce consecutive same-role messages."""
