@@ -59,6 +59,26 @@ from utils import base_url_host_matches, is_truthy_value
 logger = logging.getLogger("run_agent")
 
 
+def _agent_init_ms(started: float) -> float:
+    return round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+
+
+def _emit_init_timing(agent, stage: str, started: float, message_zh: str, **fields: Any) -> None:
+    callback = getattr(agent, "event_callback", None)
+    if not callable(callback):
+        return
+    payload = {
+        "stage": stage,
+        "elapsed_ms": _agent_init_ms(started),
+        "message_zh": message_zh,
+    }
+    payload.update({key: value for key, value in fields.items() if value is not None})
+    try:
+        callback("agent.init_timing", payload)
+    except Exception:
+        pass
+
+
 def _ra():
     """Lazy reference to ``run_agent`` so callers can patch
     ``run_agent.OpenAI`` / ``run_agent.cleanup_vm`` / ... and have those
@@ -287,6 +307,7 @@ def init_agent(
             identity even when skip_context_files=True. Project context files from the cwd
             remain skipped.
     """
+    _agent_init_basic_started = time.monotonic()
     _install_safe_stdio()
 
     agent.model = model
@@ -627,6 +648,19 @@ def init_agent(
     # single tool loop does not repeatedly re-run auxiliary vision on the
     # same image history.
     agent._anthropic_image_fallback_cache: Dict[str, str] = {}
+
+    _emit_init_timing(
+        agent,
+        "agent_init.basic",
+        _agent_init_basic_started,
+        "Agent 基础初始化完成，包括运行环境、模型和 API 模式识别。",
+        api_mode=agent.api_mode,
+        provider=agent.provider,
+        model=agent.model,
+        transport_warmed=True,
+    )
+    _agent_init_provider_started = time.monotonic()
+    _provider_client_debug: Dict[str, Any] = {}
 
     # Initialize LLM client via centralized provider router.
     # The router handles auth resolution, base URL, headers, and
@@ -1031,6 +1065,19 @@ def init_agent(
         except Exception as e:
             raise RuntimeError(f"Failed to initialize OpenAI client: {e}")
     
+    _emit_init_timing(
+        agent,
+        "agent_init.provider_client",
+        _agent_init_provider_started,
+        "模型服务客户端初始化完成，可用于判断 provider 认证或客户端创建是否耗时。",
+        client_kind="anthropic" if getattr(agent, "_anthropic_client", None) is not None else ("openai" if getattr(agent, "client", None) is not None else getattr(agent, "api_mode", "")),
+        credential_source_type="credential_pool" if getattr(agent, "_credential_pool", None) is not None else ("explicit" if api_key else "runtime"),
+        fallback_activated=getattr(agent, "_fallback_activated", False),
+        headers_count=len((getattr(agent, "_client_kwargs", {}) or {}).get("default_headers") or {}),
+        **_provider_client_debug,
+    )
+    _agent_init_tools_started = time.monotonic()
+
     # Provider fallback chain — ordered list of backup providers tried
     # when the primary is exhausted (rate-limit, overload, connection
     # failure).  Supports both legacy single-dict ``fallback_model`` and
@@ -1208,6 +1255,25 @@ def init_agent(
         "max_tokens": max_tokens,
     }
     
+    _missing_requirements_count = 0
+    try:
+        if agent.tools:
+            _requirements = _ra().check_toolset_requirements()
+            _missing_requirements_count = len([name for name, available in _requirements.items() if not available])
+    except Exception:
+        _missing_requirements_count = 0
+    _emit_init_timing(
+        agent,
+        "agent_init.tools_registry",
+        _agent_init_tools_started,
+        "工具注册表初始化完成，已统计本轮可用工具数量。",
+        tool_count=len(agent.tools or []),
+        enabled_toolsets_count=len(enabled_toolsets or []),
+        disabled_toolsets_count=len(disabled_toolsets or []),
+        missing_requirements_count=_missing_requirements_count,
+    )
+    _agent_init_config_started = time.monotonic()
+
     # In-memory todo list for task planning (one per agent/session)
     from tools.todo_tool import TodoStore
     agent._todo_store = TodoStore()
@@ -1230,6 +1296,8 @@ def init_agent(
     # needed later by the startup feasibility check.  Avoid exposing a
     # broad pseudo-public config object on the agent instance.
     agent._aux_compression_context_length_config = None
+
+    _agent_init_memory_started = time.monotonic()
 
     # Persistent memory (MEMORY.md + USER.md) -- loaded from disk
     agent._memory_store = None
@@ -1326,6 +1394,18 @@ def init_agent(
 
     from agent.memory_manager import inject_memory_provider_tools as _inject_memory_provider_tools
     _inject_memory_provider_tools(agent)
+    _emit_init_timing(
+        agent,
+        "agent_init.memory_provider",
+        _agent_init_memory_started,
+        "记忆模块初始化完成，可用于判断 memory provider 加载是否耗时。",
+        memory_enabled=bool(getattr(agent, "_memory_enabled", False)),
+        user_profile_enabled=bool(getattr(agent, "_user_profile_enabled", False)),
+        provider_name=locals().get("_mem_provider_name", ""),
+        provider_available=bool(getattr(getattr(agent, "_memory_manager", None), "providers", None)),
+        provider_count=len(getattr(getattr(agent, "_memory_manager", None), "providers", []) or []),
+    )
+    _agent_init_config_started = time.monotonic()
 
     # Skills config: nudge interval for skill creation reminders
     agent._skill_nudge_interval = 10
@@ -1609,6 +1689,19 @@ def init_agent(
 
     agent._ensure_lmstudio_runtime_loaded(_config_context_length)
 
+    _emit_init_timing(
+        agent,
+        "agent_init.config_model_metadata",
+        _agent_init_config_started,
+        "配置和模型元数据解析完成，包括上下文窗口、输出限制和压缩配置。",
+        config_loaded=bool(_agent_cfg),
+        context_length_source="config" if _config_context_length is not None else "auto",
+        context_length=_config_context_length,
+        max_tokens_source="config" if agent.max_tokens is not None else "provider_default",
+        compression_enabled=compression_enabled,
+    )
+    _agent_init_context_started = time.monotonic()
+
 
 
     # Select context engine: config-driven (like memory providers).
@@ -1721,6 +1814,16 @@ def init_agent(
     # Reject models whose context window is below the minimum required
     # for reliable tool-calling workflows (64K tokens).
     _ctx = getattr(agent.context_compressor, "context_length", 0)
+    _emit_init_timing(
+        agent,
+        "agent_init.context_engine",
+        _agent_init_context_started,
+        "上下文引擎初始化完成，可用于判断压缩器或上下文插件是否耗时。",
+        engine_name=_engine_name,
+        engine_kind="plugin" if _selected_engine is not None else "built_in",
+        copy_failed=_copy_failed,
+        context_length=_ctx,
+    )
     if _ctx and _ctx < MINIMUM_CONTEXT_LENGTH:
         raise ValueError(
             f"Model {agent.model} has a context window of {_ctx:,} tokens, "
