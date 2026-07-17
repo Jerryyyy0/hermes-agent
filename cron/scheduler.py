@@ -2833,25 +2833,27 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         )
         
         # Run the agent with an *inactivity*-based timeout: the job can run
-        # for hours if it's actively calling tools / receiving stream tokens,
-        # but a hung API call or stuck tool with no activity for the configured
-        # duration is caught and killed.  Default 600s (10 min inactivity);
-        # override via HERMES_CRON_TIMEOUT env var.  0 = unlimited.
-        #
-        # Uses the agent's built-in activity tracker (updated by
-        # _touch_activity() on every tool call, API call, and stream delta).
+        # for hours if it is actively calling tools / receiving stream tokens,
+        # but a hung API call or stuck tool with no activity is interrupted.
+        # 0 disables the inactivity limit. The config value is user-facing;
+        # HERMES_CRON_TIMEOUT remains a legacy compatibility override.
+        _cron_timeout = 600.0
+        try:
+            _cron_timeout = float(
+                (_cfg.get("cron", {}) or {}).get("inactivity_timeout_seconds", 600)
+            )
+        except (TypeError, ValueError):
+            logger.warning("Invalid cron.inactivity_timeout_seconds; using default 600s")
+            _cron_timeout = 600.0
         _raw_cron_timeout = os.getenv("HERMES_CRON_TIMEOUT", "").strip()
         if _raw_cron_timeout:
             try:
                 _cron_timeout = float(_raw_cron_timeout)
             except (ValueError, TypeError):
                 logger.warning(
-                    "Invalid HERMES_CRON_TIMEOUT=%r; using default 600s",
+                    "Invalid HERMES_CRON_TIMEOUT=%r; using config/default",
                     _raw_cron_timeout,
                 )
-                _cron_timeout = 600.0
-        else:
-            _cron_timeout = 600.0
         _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
         _POLL_INTERVAL = 5.0
         _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)

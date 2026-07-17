@@ -493,11 +493,12 @@ class TestMarkJobRun:
         assert updated["repeat"]["completed"] == 1
         assert updated["last_status"] == "ok"
 
-    def test_repeat_limit_removes_job(self, tmp_cron_dir):
+    def test_repeat_limit_retains_completed_job(self, tmp_cron_dir):
         job = create_job(prompt="Once", schedule="30m", repeat=1)
         mark_job_run(job["id"], success=True)
-        # Job should be removed after hitting repeat limit
-        assert get_job(job["id"]) is None
+        updated = get_job(job["id"])
+        assert updated["enabled"] is False
+        assert updated["state"] == "completed"
 
     def test_repeat_negative_one_is_infinite(self, tmp_cron_dir):
         # LLMs often pass repeat=-1 to mean "infinite/forever".
@@ -1335,18 +1336,23 @@ class TestClaimDispatch:
             "repeat": {"times": times, "completed": completed},
         }
 
-    def test_claim_increments_and_persists(self, tmp_cron_dir):
+    def test_claim_increments_persists_running_state_and_claim(self, tmp_cron_dir):
         save_jobs([self._oneshot(times=1, completed=0)])
         assert claim_dispatch("os1") is True
-        # Persisted BEFORE any side effect — survives a crash.
-        assert load_jobs()[0]["repeat"]["completed"] == 1
+        # Persisted BEFORE any side effect — survives a crash and lets later
+        # ticks distinguish this run from an abandoned dispatch.
+        stored = load_jobs()[0]
+        assert stored["repeat"]["completed"] == 1
+        assert stored["state"] == "running"
+        assert stored["dispatch_claim"]["at"]
+        assert stored["dispatch_claim"]["by"]
 
-    def test_already_dispatched_oneshot_is_removed(self, tmp_cron_dir):
-        # A prior tick claimed (completed==times) then died before mark_job_run
-        # could remove the job.  The next claim must refuse AND clean up.
+    def test_already_dispatched_oneshot_is_retained_for_recovery(self, tmp_cron_dir):
+        # A completed dispatch is not removed by a second caller. Due-job
+        # recovery is responsible for recording an auditable terminal state.
         save_jobs([self._oneshot(times=1, completed=1)])
         assert claim_dispatch("os1") is False
-        assert load_jobs() == []  # removed, will not re-fire
+        assert load_jobs()[0]["id"] == "os1"
 
     def test_recurring_job_is_not_claimed(self, tmp_cron_dir):
         job = {
@@ -1377,14 +1383,17 @@ class TestClaimDispatch:
         save_jobs([])
         assert claim_dispatch("ghost") is True
 
-    def test_mark_job_run_does_not_double_count_preclaimed_oneshot(self, tmp_cron_dir):
+    def test_mark_job_run_completes_preclaimed_oneshot_and_clears_claim(self, tmp_cron_dir):
         # Full lifecycle: claim bumps completed to times, then mark_job_run must
-        # NOT increment again — it recognizes the pre-claim and removes the job.
+        # not double-count and must retain an auditable completed record.
         save_jobs([self._oneshot(times=1, completed=0)])
         assert claim_dispatch("os1") is True
         assert load_jobs()[0]["repeat"]["completed"] == 1
         mark_job_run("os1", success=True)
-        assert load_jobs() == []  # completed once, removed — not fired twice
+        stored = load_jobs()[0]
+        assert stored["state"] == "completed"
+        assert stored["enabled"] is False
+        assert stored["dispatch_claim"] is None
 
     def test_mark_job_run_still_increments_recurring(self, tmp_cron_dir):
         # The double-count guard is one-shot-specific; recurring jobs keep the
@@ -1398,19 +1407,43 @@ class TestClaimDispatch:
         mark_job_run("rec", success=True)
         assert load_jobs()[0]["repeat"]["completed"] == 2
 
-    def test_get_due_jobs_removes_stale_maxed_oneshot(self, tmp_cron_dir):
-        # A claimed one-shot whose tick died leaves completed>=times with
-        # last_run_at still unset, so the recovery helper re-arms it as due.
-        # get_due_jobs must drop it instead of returning it for another fire.
+    def test_get_due_jobs_skips_fresh_claimed_oneshot(self, tmp_cron_dir):
         past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
         save_jobs([{
             "id": "os1",
             "name": "one-shot",
             "enabled": True,
+            "state": "running",
             "schedule": {"kind": "once", "run_at": past},
             "repeat": {"times": 1, "completed": 1},
+            "dispatch_claim": {"at": datetime.now(timezone.utc).isoformat(), "by": "test"},
             "next_run_at": None,
         }])
-        due = get_due_jobs()
-        assert due == []
-        assert load_jobs() == []  # cleaned up
+        assert get_due_jobs() == []
+        stored = load_jobs()[0]
+        assert stored["state"] == "running"
+        assert stored["enabled"] is True
+
+    def test_get_due_jobs_marks_expired_claimed_oneshot_failed(self, tmp_cron_dir, monkeypatch):
+        import cron.jobs as jobs
+
+        past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=661)).isoformat()
+        monkeypatch.setattr(jobs, "_dispatch_claim_ttl_seconds", lambda: 660)
+        save_jobs([{
+            "id": "os1",
+            "name": "one-shot",
+            "enabled": True,
+            "state": "running",
+            "schedule": {"kind": "once", "run_at": past},
+            "repeat": {"times": 1, "completed": 1},
+            "dispatch_claim": {"at": expired, "by": "test"},
+            "next_run_at": None,
+        }])
+        assert get_due_jobs() == []
+        stored = load_jobs()[0]
+        assert stored["enabled"] is False
+        assert stored["state"] == "failed"
+        assert stored["last_status"] == "error"
+        assert "not retried" in stored["last_error"]
+        assert stored["dispatch_claim"] is None

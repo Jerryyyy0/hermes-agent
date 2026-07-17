@@ -2565,6 +2565,14 @@ DEFAULT_CONFIG = {
         # 1 = serial (pre-v0.9 behaviour).
         # Also overridable via HERMES_CRON_MAX_PARALLEL env var.
         "max_parallel_jobs": None,
+        # Maximum inactivity before a cron agent run is interrupted. Active
+        # research may exceed this duration; only an idle run is stopped.
+        # 0 disables the inactivity limit.
+        "inactivity_timeout_seconds": 600,
+        # How long a persisted one-shot dispatch claim remains active. Keep
+        # this above inactivity_timeout_seconds so normal long-running jobs
+        # are never mistaken for crashed runs by a later ticker.
+        "dispatch_claim_ttl_seconds": 660,
         # Per-job output-file retention: save_job_output keeps the N most
         # recent .md files and prunes older ones. 0 or negative disables
         # pruning (for operators who manage cleanup externally). Default 50.

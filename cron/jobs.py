@@ -86,6 +86,37 @@ _jobs_file_lock = threading.RLock()
 _jobs_lock_state = threading.local()
 OUTPUT_DIR = CRON_DIR / "output"
 ONESHOT_GRACE_SECONDS = 120
+_DISPATCH_CLAIM_TTL_SECONDS_DEFAULT = 660
+
+
+def _dispatch_claim_ttl_seconds() -> int:
+    """Return how long a one-shot dispatch claim remains active.
+
+    The claim must outlive the normal cron inactivity timeout so a later ticker
+    can distinguish an in-flight job from a worker that died before recording
+    its terminal state.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config() or {}
+        cron_config = config.get("cron", {}) if isinstance(config, dict) else {}
+        value = int(cron_config.get("dispatch_claim_ttl_seconds", _DISPATCH_CLAIM_TTL_SECONDS_DEFAULT))
+        return value if value > 0 else _DISPATCH_CLAIM_TTL_SECONDS_DEFAULT
+    except Exception:
+        return _DISPATCH_CLAIM_TTL_SECONDS_DEFAULT
+
+
+def _dispatch_claim_is_fresh(job: Dict[str, Any], now: datetime) -> bool:
+    """Whether a persisted one-shot dispatch claim is still active."""
+    claim = job.get("dispatch_claim")
+    if not isinstance(claim, dict) or not claim.get("at"):
+        return False
+    try:
+        claimed_at = _ensure_aware(datetime.fromisoformat(str(claim["at"])))
+    except (TypeError, ValueError):
+        return False
+    return (now - claimed_at).total_seconds() < _dispatch_claim_ttl_seconds()
 
 
 def _jobs_lock_file() -> Path:
@@ -1254,9 +1285,11 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 job["last_error"] = error if not success else None
                 # Track delivery failures separately — cleared on successful delivery
                 job["last_delivery_error"] = delivery_error
-                # Clear any external-fire claim so a re-armed recurring job can
-                # be claimed again on its next fire (Phase 4C CAS).
+                # Clear dispatch claims after the worker reached a terminal
+                # state. A fresh claim is the only durable indication that a
+                # one-shot is still in flight.
                 job["fire_claim"] = None
+                job["dispatch_claim"] = None
                 
                 # Increment completed count.  Finite one-shot jobs are
                 # pre-claimed by claim_dispatch() BEFORE the side effect runs
@@ -1362,20 +1395,19 @@ def claim_dispatch(job_id: str) -> bool:
                 return True  # infinite — always dispatch
             completed = repeat.get("completed", 0)
             if completed >= times:
-                # Already dispatched the max number of times (e.g. a prior
-                # tick claimed then died before mark_job_run could remove it).
-                # Clean up so it stops appearing as due on every tick.
-                jobs.pop(i)
-                save_jobs(jobs)
-                logger.info(
-                    "Job '%s': dispatch limit reached (%d/%d) — removing",
-                    job.get("name", job["id"]),
-                    completed,
-                    times,
-                )
+                # A prior one-shot dispatch consumed the final slot. Do not
+                # run it again; stale-claim recovery records its terminal
+                # failure in _get_due_jobs_locked().
                 return False
-            # Claim this dispatch before the side effect runs.
+            # Claim this dispatch before the side effect runs. Persist a
+            # separate claim because repeat.completed only represents consumed
+            # execution capacity, not whether the worker is still running.
             repeat["completed"] = completed + 1
+            job["dispatch_claim"] = {
+                "at": _hermes_now().isoformat(),
+                "by": _machine_id(),
+            }
+            job["state"] = "running"
             save_jobs(jobs)
             logger.debug(
                 "Job '%s': claimed dispatch %d/%d",
@@ -1517,10 +1549,46 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
         if not job.get("enabled", True):
             continue
 
+        schedule = job.get("schedule", {})
+        kind = schedule.get("kind")
+        repeat = job.get("repeat") or {}
+        times = repeat.get("times")
+        completed = repeat.get("completed", 0)
+        if kind == "once" and times is not None and times > 0 and completed >= times:
+            if _dispatch_claim_is_fresh(job, now):
+                logger.debug(
+                    "Job '%s' has an active one-shot dispatch claim — skipping",
+                    job.get("name", job["id"]),
+                )
+                continue
+
+            # The final dispatch was claimed but never reached mark_job_run.
+            # Preserve an auditable terminal record instead of deleting it or
+            # risking a duplicate side effect after recovery.
+            for raw_job in raw_jobs:
+                if raw_job["id"] == job["id"]:
+                    raw_job["enabled"] = False
+                    raw_job["state"] = "failed"
+                    raw_job["last_status"] = "error"
+                    raw_job["last_error"] = (
+                        "One-shot dispatch did not finish before its claim TTL; "
+                        "not retried to preserve at-most-once execution."
+                    )
+                    raw_job["abandoned_at"] = now.isoformat()
+                    raw_job["dispatch_claim"] = None
+                    raw_job["next_run_at"] = None
+                    needs_save = True
+                    break
+            logger.warning(
+                "Job '%s': one-shot dispatch claim expired (%d/%d) — marking failed",
+                job.get("name", job["id"]),
+                completed,
+                times,
+            )
+            continue
+
         next_run = job.get("next_run_at")
         if not next_run:
-            schedule = job.get("schedule", {})
-            kind = schedule.get("kind")
 
             # One-shot jobs use a small grace window via the dedicated helper.
             recovered_next = _recoverable_oneshot_run_at(
@@ -1635,31 +1703,6 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             needs_save = True
                             break
                     # Fall through to due.append(job) — execute once now
-
-            # One-shot dispatch-limit guard (issue #38758): a finite one-shot
-            # claimed via claim_dispatch() but whose tick died before
-            # mark_job_run could remove it will have completed >= times while
-            # still looking due (last_run_at was never written, so the
-            # recovery helper re-armed it). Remove it instead of re-firing.
-            if kind == "once":
-                repeat = job.get("repeat")
-                if repeat:
-                    times = repeat.get("times")
-                    completed = repeat.get("completed", 0)
-                    if times is not None and times > 0 and completed >= times:
-                        logger.info(
-                            "Job '%s': one-shot dispatch limit reached (%d/%d) "
-                            "— removing stale due entry",
-                            job.get("name", job["id"]),
-                            completed,
-                            times,
-                        )
-                        for rj in raw_jobs:
-                            if rj["id"] == job["id"]:
-                                raw_jobs.remove(rj)
-                                needs_save = True
-                                break
-                        continue
 
             due.append(job)
 
