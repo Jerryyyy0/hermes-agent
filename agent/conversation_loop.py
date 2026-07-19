@@ -1176,6 +1176,15 @@ def run_conversation(
                         thinking_spinner = None
                     if agent.thinking_callback:
                         agent.thinking_callback("")
+                    if agent.event_callback:
+                        try:
+                            agent.event_callback("agent.model_first_delta", {
+                                "api_call_count": api_call_count,
+                                "model": agent.model,
+                                "provider": agent.provider,
+                            })
+                        except Exception:
+                            pass
 
                 _use_streaming = True
                 # Provider signaled "stream not supported" on a previous
