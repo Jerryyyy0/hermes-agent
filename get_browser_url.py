@@ -1,212 +1,199 @@
 #!/usr/bin/env python3
-"""
-获取当前浏览器（Chrome / Safari / Arc / Edge）活动标签页的 URL。
-macOS 上通过 AppleScript / JXA 实现。
+"""Get browser tab URLs on macOS via AppleScript.
+
+Usage:
+    python3 get_browser_url.py
+    python3 get_browser_url.py --browser "Google Chrome"
+    python3 get_browser_url.py --all --browser "Google Chrome"
+    python3 get_browser_url.py --json
+    python3 get_browser_url.py --list
 """
 
+import argparse
+import json
 import subprocess
 import sys
-import json
+from typing import NamedTuple
 
-BROWSER_APPS = {
-    "Google Chrome": (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'if frontApp is "Google Chrome" then\n'
-        '  tell application "Google Chrome"\n'
-        '    set currentURL to URL of active tab of front window\n'
-        '    return currentURL\n'
-        '  end tell\n'
-        'end if'
+
+class BrowserScripts(NamedTuple):
+    url: str
+    title: str | None
+    all_tabs: str | None = None
+
+
+def chromium_scripts(app: str) -> BrowserScripts:
+    return BrowserScripts(
+        url=f'tell application "{app}" to return URL of active tab of front window',
+        title=f'tell application "{app}" to return title of active tab of front window',
+        all_tabs=(
+            f'tell application "{app}"\n'
+            '  set output to ""\n'
+            '  repeat with w in windows\n'
+            '    set winIdx to id of w\n'
+            '    repeat with t in tabs of w\n'
+            '      set output to output & winIdx & "|" & (index of t) & "|" & (URL of t) & "|" & (title of t) & linefeed\n'
+            '    end repeat\n'
+            '  end repeat\n'
+            '  return output\n'
+            'end tell'
+        ),
+    )
+
+
+BROWSERS: dict[str, BrowserScripts] = {
+    "Safari": BrowserScripts(
+        url='tell application "Safari" to return URL of front document',
+        title='tell application "Safari" to return name of front document',
     ),
-    "Safari": (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'if frontApp is "Safari" then\n'
-        '  tell application "Safari"\n'
-        '    set currentURL to URL of current tab of front window\n'
-        '    return currentURL\n'
-        '  end tell\n'
-        'end if'
+    "Google Chrome": chromium_scripts("Google Chrome"),
+    "Arc": chromium_scripts("Arc"),
+    "Brave Browser": chromium_scripts("Brave Browser"),
+    "Microsoft Edge": chromium_scripts("Microsoft Edge"),
+    "Vivaldi": chromium_scripts("Vivaldi"),
+    "Opera": chromium_scripts("Opera"),
+    "Chromium": chromium_scripts("Chromium"),
+    "Orion": BrowserScripts(
+        url='tell application "Orion" to return URL of front document',
+        title='tell application "Orion" to return name of front document',
     ),
-    "Arc": (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'if frontApp is "Arc" then\n'
-        '  tell application "Arc"\n'
-        '    set currentURL to URL of active tab of front window\n'
-        '    return currentURL\n'
-        '  end tell\n'
-        'end if'
-    ),
-    "Microsoft Edge": (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'if frontApp is "Microsoft Edge" then\n'
-        '  tell application "Microsoft Edge"\n'
-        '    set currentURL to URL of active tab of front window\n'
-        '    return currentURL\n'
-        '  end tell\n'
-        'end if'
-    ),
-    "Brave Browser": (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'if frontApp is "Brave Browser" then\n'
-        '  tell application "Brave Browser"\n'
-        '    set currentURL to URL of active tab of front window\n'
-        '    return currentURL\n'
-        '  end tell\n'
-        'end if'
+    "SigmaOS": chromium_scripts("SigmaOS"),
+    "Firefox": BrowserScripts(
+        url=(
+            'tell application "System Events" to set frontmost of process "firefox" to true\n'
+            'delay 0.1\n'
+            'tell application "System Events"\n'
+            '  keystroke "l" using command down\n'
+            '  keystroke "c" using command down\n'
+            '  key code 53\n'
+            'end tell\n'
+            'delay 0.05\n'
+            'return the clipboard'
+        ),
+        title=None,
     ),
 }
 
 
-def get_url_from_frontmost_browser() -> str | None:
-    """尝试从最前端的浏览器获取当前 URL。"""
-    # 先找前端应用
-    front_app_cmd = (
-        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-        'return frontApp'
+def osascript(script: str, *, timeout: int = 5) -> str:
+    result = subprocess.run(
+        ["osascript", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
     )
-    try:
-        front_app = subprocess.run(
-            ["osascript", "-e", front_app_cmd],
-            capture_output=True, text=True, timeout=5
-        ).stdout.strip()
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-        front_app = None
-
-    if not front_app:
-        return None
-
-    script = BROWSER_APPS.get(front_app)
-    if not script:
-        print(f"当前前端应用是 {front_app}，不支持或不是浏览器。", file=sys.stderr)
-        return None
-
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-        else:
-            print(f"AppleScript 错误: {result.stderr.strip()}", file=sys.stderr)
-            return None
-    except subprocess.TimeoutExpired:
-        print("获取 URL 超时", file=sys.stderr)
-        return None
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip())
+    return result.stdout.rstrip("\n")
 
 
-def get_all_tabs_urls(browser: str = "Google Chrome") -> list[dict]:
-    """获取指定浏览器所有窗口所有标签页的 URL。"""
-    if browser not in BROWSER_APPS:
-        print(f"不支持的浏览器: {browser}", file=sys.stderr)
-        return []
-
+def get_frontmost_app() -> str | None:
     script = (
-        f'tell application "{browser}"\n'
-        '  set allTabs to {}\n'
-        '  repeat with w in windows\n'
-        '    repeat with t in tabs of w\n'
-        '      set end of allTabs to {{url:URL of t, title:title of t}} as record\n'
-        '    end repeat\n'
-        '  end repeat\n'
-        '  return allTabs\n'
+        'tell application "System Events"\n'
+        '  return name of first application process whose frontmost is true\n'
         'end tell'
     )
-
-    # JSON 化输出 — Python 端不好解析 AppleScript record，走文本
-    script_text = (
-        f'tell application "{browser}"\n'
-        '  set output to ""\n'
-        '  repeat with w in windows\n'
-        '    set winIdx to id of w\n'
-        '    repeat with t in tabs of w\n'
-        '      set output to output & winIdx & "|" & (index of t) & "|" & (URL of t) & "|" & (title of t) & linefeed\n'
-        '    end repeat\n'
-        '  end repeat\n'
-        '  return output\n'
-        'end tell'
-    )
-
     try:
-        result = subprocess.run(
-            ["osascript", "-e", script_text],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode != 0:
-            print(f"错误: {result.stderr.strip()}", file=sys.stderr)
-            return []
+        return osascript(script)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return None
 
-        tabs = []
-        for line in result.stdout.strip().splitlines():
-            parts = line.split("|", 3)
-            if len(parts) == 4:
-                tabs.append({
-                    "window_id": parts[0],
-                    "tab_index": int(parts[1]),
-                    "url": parts[2],
-                    "title": parts[3],
-                })
-        return tabs
-    except subprocess.TimeoutExpired:
-        print("获取所有标签页超时", file=sys.stderr)
-        return []
+
+def find_browser(name: str) -> tuple[str, BrowserScripts] | None:
+    normalized = name.casefold()
+    for browser, scripts in BROWSERS.items():
+        if browser.casefold() in normalized or normalized in browser.casefold():
+            return browser, scripts
+    return None
+
+
+def get_browser_info(browser_name: str | None = None) -> dict[str, str | None] | None:
+    selected = find_browser(browser_name or get_frontmost_app() or "")
+    if selected is None:
+        return None
+
+    browser, scripts = selected
+    try:
+        url = osascript(scripts.url)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Failed to get URL from {browser}: {exc}") from exc
+
+    title = None
+    if scripts.title:
+        try:
+            title = osascript(scripts.title)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
+
+    return {"url": url, "title": title, "browser": browser} if url else None
+
+
+def get_all_tabs(browser_name: str) -> list[dict[str, str | int]]:
+    selected = find_browser(browser_name)
+    if selected is None:
+        raise RuntimeError(f"Unsupported browser: {browser_name}")
+
+    browser, scripts = selected
+    if scripts.all_tabs is None:
+        raise RuntimeError(f"Listing all tabs is not supported for {browser}")
+
+    output = osascript(scripts.all_tabs, timeout=10)
+    tabs: list[dict[str, str | int]] = []
+    for line in output.splitlines():
+        parts = line.split("|", 3)
+        if len(parts) != 4:
+            continue
+        window_id, tab_index, url, title = parts
+        tabs.append(
+            {
+                "window_id": window_id,
+                "tab_index": int(tab_index),
+                "url": url,
+                "title": title,
+            }
+        )
+    return tabs
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Get browser tab URLs on macOS.")
+    parser.add_argument("--browser", "-b", help="Browser name; defaults to the frontmost app.")
+    parser.add_argument("--all", "-a", action="store_true", help="List every tab in the selected browser.")
+    parser.add_argument("--json", "-j", action="store_true", help="Output JSON.")
+    parser.add_argument("--list", action="store_true", help="Output URL and title on separate lines.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        if args.all:
+            tabs = get_all_tabs(args.browser or "Google Chrome")
+            if args.json:
+                print(json.dumps(tabs, ensure_ascii=False, indent=2))
+            else:
+                for tab in tabs:
+                    print(f"[Window {tab['window_id']} - Tab {tab['tab_index']}] {tab['title']}")
+                    print(f"  {tab['url']}\n")
+            return 0
+
+        info = get_browser_info(args.browser)
+        if info is None:
+            print("Error: No supported browser is selected or frontmost.", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        elif args.list:
+            print(info["url"])
+            print(info.get("title") or "(no title)")
+        else:
+            print(info["url"])
+        return 0
+    except (RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="获取浏览器 URL 工具 (macOS)")
-    parser.add_argument("--all", "-a", action="store_true",
-                        help="获取指定浏览器所有标签页 URL（默认仅当前激活标签页）")
-    parser.add_argument("--browser", "-b", default=None,
-                        help="指定浏览器名称，如 'Google Chrome'（默认自动检测前端浏览器）")
-    parser.add_argument("--json", "-j", action="store_true",
-                        help="以 JSON 格式输出")
-    args = parser.parse_args()
-
-    if args.all:
-        browser = args.browser or "Google Chrome"
-        tabs = get_all_tabs_urls(browser)
-        if args.json:
-            print(json.dumps(tabs, ensure_ascii=False, indent=2))
-        else:
-            for t in tabs:
-                print(f"[窗口 {t['window_id']} - 标签 {t['tab_index']}] {t['title']}")
-                print(f"  {t['url']}\n")
-    else:
-        browser = args.browser
-        if browser:
-            script = BROWSER_APPS.get(browser)
-            if script is None:
-                print(f"不支持的浏览器: {browser}", file=sys.stderr)
-                sys.exit(1)
-            try:
-                result = subprocess.run(
-                    ["osascript", "-e", script.replace(
-                        'tell application "System Events" to set frontApp to name of first process whose frontmost is true\n'
-                        'if frontApp is "BROWSER" then\n',
-                        "").replace(
-                        'end if',
-                        ""
-                    )] if False else ["osascript", "-e",
-                        f'tell application "{browser}"\n'
-                        f'  set currentURL to URL of active tab of front window\n'
-                        f'  return currentURL\n'
-                        f'end tell'
-                    ],
-                    capture_output=True, text=True, timeout=5
-                )
-                url = result.stdout.strip() if result.returncode == 0 else None
-            except:
-                url = None
-        else:
-            url = get_url_from_frontmost_browser()
-
-        if url:
-            if args.json:
-                print(json.dumps({"url": url}, ensure_ascii=False, indent=2))
-            else:
-                print(url)
-        else:
-            print("无法获取当前浏览器 URL", file=sys.stderr)
-            sys.exit(1)
+    raise SystemExit(main())
