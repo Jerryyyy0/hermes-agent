@@ -123,6 +123,52 @@ def _sanitize_label_value(value: str) -> str:
     return cleaned
 
 
+def _zhiling_runtime_overrides_active() -> bool:
+    """Return whether this process belongs to a Zhiling user runtime."""
+    return bool((os.getenv("ZHILING_USER_ID") or "").strip())
+
+
+def _zhiling_expected_container_name(configured_name: str | None) -> str | None:
+    """Force a deterministic, user-scoped sandbox name in Zhiling runtimes."""
+    user_id = (os.getenv("ZHILING_USER_ID") or "").strip()
+    if not user_id:
+        return configured_name
+    expected = f"zhiling-user-{user_id}-sandbox"
+    if configured_name and configured_name != expected:
+        logger.warning(
+            "Ignoring mismatched Zhiling sandbox name %s; expected %s",
+            configured_name,
+            expected,
+        )
+    return expected
+
+
+def _extract_container_name_from_extra_args(
+    extra_args: list[str],
+) -> tuple[str | None, list[str]]:
+    """Remove Docker --name flags and return their last configured value."""
+    configured_name: str | None = None
+    validated: list[str] = []
+    index = 0
+    while index < len(extra_args):
+        arg = extra_args[index]
+        if arg == "--name":
+            if index + 1 < len(extra_args):
+                configured_name = extra_args[index + 1].strip() or None
+                index += 2
+                continue
+            logger.warning("Ignoring docker_extra_args --name without a value")
+            index += 1
+            continue
+        if arg.startswith("--name="):
+            configured_name = arg.split("=", 1)[1].strip() or None
+            index += 1
+            continue
+        validated.append(arg)
+        index += 1
+    return configured_name, validated
+
+
 def _get_active_profile_name() -> str:
     """Return the active Hermes profile name, or ``"default"`` on any error.
 
@@ -842,6 +888,10 @@ class DockerEnvironment(BaseEnvironment):
                 logger.warning("Ignoring non-string docker_extra_args entry: %r", arg)
                 continue
             validated_extra.append(arg)
+        configured_container_name, validated_extra = _extract_container_name_from_extra_args(
+            validated_extra
+        )
+        configured_container_name = _zhiling_expected_container_name(configured_container_name)
 
         all_run_args = (
             security_args
@@ -855,7 +905,7 @@ class DockerEnvironment(BaseEnvironment):
         logger.info(f"Docker run_args: {all_run_args}")
 
         # Start the container directly via `docker run -d`.
-        container_name = f"hermes-{uuid.uuid4().hex[:8]}"
+        container_name = configured_container_name or f"hermes-{uuid.uuid4().hex[:8]}"
         # Labels make hermes-created containers identifiable to:
         #   * the orphan reaper (`hermes-agent=1` for the global sweep filter)
         #   * future cross-process reuse (`hermes-task-id`, `hermes-profile`)
@@ -873,6 +923,7 @@ class DockerEnvironment(BaseEnvironment):
         # Save args for container recreation on "No such container" recovery.
         self._image = image
         self._container_name = container_name
+        self._configured_container_name = configured_container_name
         self._image_uses_s6_init = image_uses_s6_init
         self._all_run_args = all_run_args
 
@@ -896,7 +947,12 @@ class DockerEnvironment(BaseEnvironment):
         # force a clean start.
         reused = False
         if persist_across_processes:
-            existing = self._find_reusable_container(task_label, profile_name)
+            if configured_container_name:
+                existing = self._find_container_by_name(configured_container_name)
+            elif _zhiling_runtime_overrides_active():
+                existing = None
+            else:
+                existing = self._find_reusable_container(task_label, profile_name)
             if existing is not None:
                 container_id, state = existing
                 self._container_id = container_id
@@ -1066,10 +1122,16 @@ class DockerEnvironment(BaseEnvironment):
         )
         self._container_id = None
 
-        # 1. Try label-based reuse (another process may have recreated it).
+        # 1. Try deterministic-name reuse for Zhiling; ordinary Hermes keeps
+        # label-based reuse for backwards compatibility.
         task_label = self._labels.get("hermes-task-id", "")
         profile_label = self._labels.get("hermes-profile", "")
-        existing = self._find_reusable_container(task_label, profile_label)
+        if self._configured_container_name:
+            existing = self._find_container_by_name(self._configured_container_name)
+        elif _zhiling_runtime_overrides_active():
+            existing = None
+        else:
+            existing = self._find_reusable_container(task_label, profile_label)
         if existing is not None:
             cid, state = existing
             if state == "running":
@@ -1094,7 +1156,7 @@ class DockerEnvironment(BaseEnvironment):
                 return False
             try:
                 import uuid as _uuid
-                new_name = f"hermes-{_uuid.uuid4().hex[:8]}"
+                new_name = self._configured_container_name or f"hermes-{_uuid.uuid4().hex[:8]}"
                 init_args = [] if self._image_uses_s6_init else ["--init"]
                 label_args = []
                 for k, v in self._labels.items():
@@ -1251,6 +1313,37 @@ class DockerEnvironment(BaseEnvironment):
             if state == "running" and running is None:
                 running = (cid, state)
         return running or first
+
+    def _find_container_by_name(self, container_name: str) -> Optional[tuple[str, str]]:
+        """Look up exactly one Docker container by its deterministic name."""
+        try:
+            result = subprocess.run(
+                [
+                    self._docker_exe, "ps", "-a",
+                    "--filter", f"name=^{container_name}$",
+                    "--format", "{{.ID}}\t{{.State}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.debug("docker name probe failed: %s", e)
+            return None
+        if result.returncode != 0:
+            logger.debug(
+                "docker name probe returned %d: %s",
+                result.returncode,
+                result.stderr.strip(),
+            )
+            return None
+        for line in result.stdout.splitlines():
+            parts = line.strip().split("\t", 1)
+            if len(parts) == 2:
+                return parts[0], parts[1].lower()
+        return None
 
     def cleanup(self, *, force_remove: bool = False):
         """Tear down the container according to persist mode and *force_remove*.
