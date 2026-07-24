@@ -1003,8 +1003,8 @@ def _resolve_default_model_snapshot() -> Optional[str]:
     Mirrors the unpinned-model resolution in ``cron/scheduler.py`` ``run_job``:
     read ``config.yaml`` ``model.default`` (or the ``model`` alias / bare string
     form), applying the managed-scope overlay and env expansion. Used by
-    ``create_job`` to snapshot the default model for unpinned jobs so a later
-    swap of the global default is detected at fire time (#44585).
+    ``create_job`` to retain the creation-time default model as audit metadata
+    for unpinned jobs. Scheduler execution always resolves the current default.
 
     Returns the resolved model string, or ``None`` if config is missing/empty
     or resolution fails (fail-open — caller treats ``None`` as "no snapshot").
@@ -1052,12 +1052,12 @@ def _compute_provider_model_snapshots(
     base_url: Any,
     no_agent: Any,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Snapshot unpinned inference axes for the provider/model drift guard.
+    """Capture creation-time inference axes as compatible audit metadata.
 
-    Agent cron jobs with unpinned provider/model follow global config at fire
-    time. Capture the current resolution for each unpinned axis so a later
-    global switch fails closed instead of silently changing spend. Pinned axes
-    and no-agent script jobs intentionally carry no snapshot.
+    Agent cron jobs with unpinned provider/model resolve global config at fire
+    time. These snapshots preserve the creation/update-time context for audits
+    and old jobs.json files; they never authorize or block a future run. Pinned
+    axes and no-agent script jobs intentionally carry no snapshot.
     """
     normalized_provider = _normalize_job_optional_text(provider)
     normalized_model = _normalize_job_optional_text(model)

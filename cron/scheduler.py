@@ -2656,6 +2656,37 @@ def _guard_job_credential_exfil(job: dict) -> None:
         raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
+_GLOBAL_FALLBACK_REASONS = frozenset({
+    "auth",
+    "auth_permanent",
+    "billing",
+    "rate_limit",
+    "upstream_rate_limit",
+    "overloaded",
+    "server_error",
+    "timeout",
+    "model_not_found",
+})
+
+
+def _is_global_cron_fallback_eligible(error: Exception, *, provider: str, model: str) -> bool:
+    """Whether a pinned cron may retry once using current global inference."""
+    try:
+        from agent.error_classifier import classify_api_error
+
+        classified = classify_api_error(error, provider=provider, model=model)
+        return classified.reason.value in _GLOBAL_FALLBACK_REASONS
+    except Exception:
+        # Never turn an unclassified scheduler, prompt, or tool failure into a
+        # model change. The classifier is required for this recovery path.
+        return False
+
+
+def _cron_attempt_summary(kind: str, provider: str, model: str, error: str | None) -> str:
+    status = "succeeded" if not error else f"failed: {error}"
+    return f"- {kind}: provider={provider or 'default'}, model={model or 'default'}; {status}"
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None
 ) -> tuple[bool, str, str, Optional[str]]:
@@ -2789,6 +2820,18 @@ def run_job(
     # ---------------------------------------------------------------
     from run_agent import AIAgent
 
+    # Allocate the durable execution identity before any LLM setup can fail.
+    # A failed cron execution is a completed conversation, even if provider
+    # resolution or prompt assembly prevents AIAgent from being constructed.
+    _cron_session_id = str(job.get("_cron_session_id") or "").strip() or (
+        f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+    )
+    job["_cron_session_id"] = _cron_session_id
+    _cron_session_failed = False
+    _cron_session_owner = not bool(job.get("_cron_session_continuation"))
+    _cron_session_prompt_written = False
+    _cron_attempts = list(job.get("_cron_attempts") or [])
+
     # Initialize SQLite session store so cron job messages are persisted
     # and discoverable via session_search (same pattern as gateway/run.py).
     #
@@ -2856,6 +2899,43 @@ def run_job(
     except Exception as e:
         logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
 
+    _cron_session_started_at = _hermes_now().timestamp()
+    if _session_db is not None:
+        try:
+            _session_db.ensure_session(
+                _cron_session_id,
+                source="cron",
+                model=str(job.get("model") or "").strip() or None,
+                cwd=str(job.get("workdir") or "").strip() or None,
+            )
+        except Exception as exc:
+            logger.debug("Job '%s': failed to pre-create cron session: %s", job_id, exc)
+
+    def _persist_pre_agent_failure(error: str, prompt_text: str | None = None) -> None:
+        """Persist setup failures that occur before AIAgent owns the transcript."""
+        nonlocal _cron_session_prompt_written
+        if _session_db is None:
+            return
+        try:
+            if not _cron_session_prompt_written and _cron_session_owner:
+                _session_db.append_message(
+                    _cron_session_id,
+                    "user",
+                    prompt_text or str(job.get("prompt") or ""),
+                    timestamp=_cron_session_started_at,
+                )
+                _cron_session_prompt_written = True
+            _session_db.append_message(
+                _cron_session_id,
+                "assistant",
+                error,
+                timestamp=_hermes_now().timestamp(),
+            )
+            if _cron_session_owner:
+                _session_db.end_session(_cron_session_id, "cron_error")
+        except Exception as exc:
+            logger.debug("Job '%s': failed to persist cron failure: %s", job_id, exc)
+
     # Wake-gate: if this job has a pre-check script, run it BEFORE building
     # the prompt so a ``{"wakeAgent": false}`` response can short-circuit
     # the whole agent run. We pass the result into _build_job_prompt so
@@ -2902,12 +2982,12 @@ def run_job(
             "and the match is a false positive, rephrase the content to avoid "
             "the threat pattern (`tools/cronjob_tools.py::_CRON_THREAT_PATTERNS`)."
         )
+        _persist_pre_agent_failure(str(block_exc), str(job.get("prompt") or ""))
         return False, blocked_doc, "", str(block_exc)
     if prompt is None:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
         return True, "", SILENT_MARKER, None
     origin = _resolve_origin(job)
-    _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
 
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
     logger.info("Prompt: %s", prompt[:100])
@@ -3159,17 +3239,6 @@ def run_job(
         # off-host call is ever made with a stored key.
         _guard_job_credential_exfil(job)
 
-        primary_model_for_drift = model
-        configured_provider_for_drift = (
-            str(_model_cfg.get("provider") or "").strip().lower()
-            if isinstance(_model_cfg, dict)
-            else ""
-        )
-        primary_provider_for_drift = (
-            str(job.get("provider") or "").strip().lower()
-            or configured_provider_for_drift
-            or None
-        )
         try:
             # Do not inject HERMES_INFERENCE_PROVIDER here. resolve_runtime_provider()
             # already prefers persisted config over stale shell/env overrides when
@@ -3187,18 +3256,10 @@ def run_job(
             if job.get("base_url"):
                 runtime_kwargs["explicit_base_url"] = job.get("base_url")
             runtime = resolve_runtime_provider(**runtime_kwargs)
-            primary_provider_for_drift = (
-                str(runtime.get("provider") or "").strip().lower()
-                or primary_provider_for_drift
-            )
         except AuthError as auth_exc:
             # Primary provider auth failed — try each configured provider/model
             # pair atomically. Keeping the primary model while changing only the
             # provider can silently route a paid GPT model through OpenRouter.
-            primary_provider_for_drift = (
-                str(getattr(auth_exc, "provider", "") or "").strip().lower()
-                or primary_provider_for_drift
-            )
             logger.warning("Job '%s': primary auth failed (%s), trying fallback", job_id, auth_exc)
             fb_list = get_fallback_chain(_cfg)
             runtime = None
@@ -3242,61 +3303,9 @@ def run_job(
             _cfg if isinstance(_cfg, dict) else {}, str(model)
         )
 
-        # Provider/model-drift fail-closed guard (#44585).
-        #
-        # An UNPINNED job (no explicit job["provider"]/["model"]) follows the
-        # global default, which can change after the job was created — a switch
-        # to a paid PROVIDER (e.g. nous) OR a paid MODEL on the same provider
-        # (e.g. claude-fable-5 on openrouter). Without a guard the job would
-        # silently inherit that change and spend real money on every tick — the
-        # $7.73 incident named BOTH a provider and a model.
-        #
-        # create_job() snapshots whatever resolution would have picked at
-        # creation for each unpinned axis (job["provider_snapshot"] /
-        # job["model_snapshot"]). Here, for each axis that (a) has a snapshot and
-        # (b) is unpinned and (c) currently resolves to a DIFFERENT value, we
-        # fail closed: skip this run, make NO paid call, and deliver a loud,
-        # actionable alert telling the user to pin the axis explicitly.
-        #
-        # Back-compat: an axis with no snapshot (pre-existing jobs, no_agent, or
-        # any axis whose creation-time resolution failed) behaves exactly as
-        # before — the guard never engages for it. Pinned axes are unaffected.
-        _drift: list[str] = []
-        _provider_snapshot = (job.get("provider_snapshot") or "").strip().lower()
-        if _provider_snapshot and not (job.get("provider") or "").strip():
-            _current_provider = str(
-                primary_provider_for_drift or runtime.get("provider") or ""
-            ).strip().lower()
-            if _current_provider and _current_provider != _provider_snapshot:
-                _drift.append(
-                    f"provider '{_provider_snapshot}' -> '{_current_provider}'"
-                )
-        _model_snapshot = (job.get("model_snapshot") or "").strip().lower()
-        if _model_snapshot and not (job.get("model") or "").strip():
-            _current_model = str(primary_model_for_drift or "").strip().lower()
-            if _current_model and _current_model != _model_snapshot:
-                _drift.append(
-                    f"model '{_model_snapshot}' -> '{_current_model}'"
-                )
-        if _drift:
-            _changes = "; ".join(_drift)
-            logger.warning(
-                "Job '%s': SKIPPED — global inference config drifted since "
-                "creation (%s) and this job is unpinned. Skipped to prevent "
-                "unintended spend. Pin explicitly to proceed: "
-                "`cronjob action=update job_id=%s provider=<p> model=<m>`.",
-                job_id,
-                _changes,
-                job_id,
-            )
-            raise RuntimeError(
-                f"Skipped to prevent unintended spend: global inference config "
-                f"drifted since this job was created ({_changes}), and this job "
-                f"is unpinned. No inference call was made. To run on the new "
-                f"config, pin it explicitly: `cronjob action=update "
-                f"job_id={job_id} provider=<provider> model=<model>` "
-                f"(or pin the original values to keep them). See #44585."
-            )
+        # Snapshots are retained in jobs.json as creation-time audit metadata.
+        # Unpinned jobs deliberately resolve their current global inference at
+        # every fire, so a changed snapshot must never block this execution.
 
         fallback_model = get_fallback_chain(_cfg) or None
         credential_pool = None
@@ -3337,6 +3346,13 @@ def run_job(
                 job_id, _mcp_exc,
             )
 
+        _cron_attempts.append(
+            {
+                "kind": "global_fallback" if job.get("_cron_global_fallback") else "pinned" if (job.get("provider") or job.get("model")) else "global",
+                "provider": str(runtime.get("provider") or ""),
+                "model": str(model or ""),
+            }
+        )
         agent = AIAgent(
             model=model,
             api_key=runtime.get("api_key"),
@@ -3594,6 +3610,71 @@ def run_job(
         
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
+        _cron_session_failed = True
+        primary_provider = str(locals().get("runtime", {}).get("provider") or job.get("provider") or "")
+        primary_model = str(locals().get("model") or job.get("model") or "")
+        is_pinned = bool(str(job.get("provider") or "").strip() or str(job.get("model") or "").strip())
+        if (
+            is_pinned
+            and not job.get("_cron_global_fallback")
+            and _is_global_cron_fallback_eligible(
+                e, provider=primary_provider, model=primary_model
+            )
+        ):
+            fallback_job = dict(job)
+            fallback_job.update(
+                {
+                    "provider": None,
+                    "model": None,
+                    "base_url": None,
+                    "provider_snapshot": None,
+                    "model_snapshot": None,
+                    "_cron_global_fallback": True,
+                    "_cron_session_id": _cron_session_id,
+                    "_cron_session_continuation": True,
+                    "_cron_attempts": _cron_attempts,
+                }
+            )
+            logger.warning(
+                "Job '%s': pinned inference failed; retrying once with current global inference",
+                job_id,
+            )
+            fallback_success, fallback_output, fallback_response, fallback_error = run_job(
+                fallback_job, defer_agent_teardown=defer_agent_teardown
+            )
+            fallback_attempt = _cron_attempts[-1] if _cron_attempts else {}
+            attempts = "\n".join(
+                (
+                    "## Inference Attempts",
+                    _cron_attempt_summary("pinned", primary_provider, primary_model, error_msg),
+                    _cron_attempt_summary(
+                        "global_fallback",
+                        str(fallback_attempt.get("provider") or ""),
+                        str(fallback_attempt.get("model") or ""),
+                        fallback_error,
+                    ),
+                )
+            )
+            if fallback_success:
+                _cron_session_failed = False
+            return (
+                fallback_success,
+                f"{fallback_output}\n\n{attempts}",
+                fallback_response,
+                fallback_error,
+            )
+        if agent is None:
+            _persist_pre_agent_failure(error_msg, locals().get("prompt"))
+        elif _session_db is not None and _cron_session_owner:
+            try:
+                _session_db.append_message(
+                    _cron_session_id,
+                    "assistant",
+                    error_msg,
+                    timestamp=_hermes_now().timestamp(),
+                )
+            except Exception as exc:
+                logger.debug("Job '%s': failed to append cron error: %s", job_id, exc)
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
         
         output = f"""# Cron Job: {job_name} (FAILED)
@@ -3633,7 +3714,7 @@ def run_job(
         clear_session_vars(_ctx_tokens)
         for _var_name in _cron_delivery_vars:
             _VAR_MAP[_var_name].set("")
-        if _session_db:
+        if _session_db and _cron_session_owner:
             # Title the cron session from the job (name -> id) and PERSIST it
             # BEFORE end_session()/close() tear the connection down, so the
             # close can never run over an in-flight title write (#50536). The
@@ -3668,13 +3749,21 @@ def run_job(
                     except (Exception, KeyboardInterrupt):
                         continue
             try:
-                _session_db.end_session(_cron_session_id, "cron_complete")
+                _session_db.end_session(
+                    _cron_session_id,
+                    "cron_error" if _cron_session_failed else "cron_complete",
+                )
             except (Exception, KeyboardInterrupt) as e:
                 logger.debug("Job '%s': failed to end session: %s", job_id, e)
             try:
                 _session_db.close()
             except (Exception, KeyboardInterrupt) as e:
                 logger.debug("Job '%s': failed to close SQLite session store: %s", job_id, e)
+        elif _session_db is not None:
+            try:
+                _session_db.close()
+            except (Exception, KeyboardInterrupt) as e:
+                logger.debug("Job '%s': failed to close nested SQLite session store: %s", job_id, e)
         # Release subprocesses, terminal sandboxes, browser daemons, and the
         # main OpenAI/httpx client held by this ephemeral cron agent. Without
         # this, a gateway that ticks cron every N minutes leaks fds per job
