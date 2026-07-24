@@ -446,6 +446,51 @@ class TestGatewayApprovalAllowPermanent:
 
     @patch(_TIRITH_PATCH,
            return_value=_tirith_result("warn",
+                                       [
+                                           {
+                                               "rule_id": "schemeless-url-in-sink-context",
+                                               "severity": "MEDIUM",
+                                               "title": "Schemeless URL in sink context",
+                                               "description": "URL without explicit scheme in a sink",
+                                               "unexpected": "must not cross the protocol boundary",
+                                           },
+                                           {
+                                               "rule_id": "pipe-to-interpreter",
+                                               "severity": "HIGH",
+                                               "title": "Pipe to interpreter",
+                                               "description": "Command pipes curl to python3",
+                                           },
+                                       ],
+                                       "multiple findings"))
+    def test_tirith_findings_are_structured_and_canonical_fields_unchanged(self, mock_tirith):
+        payload = self._capture_gateway_payload(
+            "curl -sL https://tenapi.cn/v2/hotlist | python3 -c 'import sys; print(sys.stdin.read())'",
+            "gw-structured-findings",
+        )
+
+        assert payload["pattern_key"] == "tirith:schemeless-url-in-sink-context"
+        assert payload["pattern_keys"] == [
+            "tirith:schemeless-url-in-sink-context",
+            "script execution via -e/-c flag",
+        ]
+        assert payload["description"].startswith("Security scan — [MEDIUM]")
+        assert payload["tirith_findings"] == [
+            {
+                "rule_id": "schemeless-url-in-sink-context",
+                "severity": "MEDIUM",
+                "title": "Schemeless URL in sink context",
+                "description": "URL without explicit scheme in a sink",
+            },
+            {
+                "rule_id": "pipe-to-interpreter",
+                "severity": "HIGH",
+                "title": "Pipe to interpreter",
+                "description": "Command pipes curl to python3",
+            },
+        ]
+
+    @patch(_TIRITH_PATCH,
+           return_value=_tirith_result("warn",
                                        [{"rule_id": "homograph_url"}],
                                        "homograph URL"))
     def test_mixed_tirith_and_pattern_allows_permanent(self, mock_tirith):

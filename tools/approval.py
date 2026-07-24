@@ -3035,6 +3035,40 @@ def request_tool_approval(
 # Combined pre-exec guard (tirith + dangerous command detection)
 # =========================================================================
 
+_TIRITH_FINDING_DISPLAY_FIELDS = (
+    "rule_id",
+    "severity",
+    "title",
+    "description",
+    "remediation",
+)
+
+
+def _sanitize_tirith_findings(findings) -> list[dict[str, str]]:
+    """Keep only stable, display-safe fields from Tirith findings.
+
+    This is an additive approval-payload field for browser clients. Canonical
+    approval keys and descriptions remain the source of truth for policy.
+    """
+    sanitized = []
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            continue
+        item = {
+            key: str(finding[key]).strip()
+            for key in _TIRITH_FINDING_DISPLAY_FIELDS
+            if finding.get(key) is not None and str(finding[key]).strip()
+        }
+        if item:
+            sanitized.append(item)
+    return sanitized
+
+
+def _redact_tirith_findings(findings: list[dict[str, str]], redact) -> list[dict[str, str]]:
+    """Apply the existing display redaction policy to structured findings."""
+    return [{key: redact(value) for key, value in finding.items()} for finding in findings]
+
+
 def _format_tirith_description(tirith_result: dict) -> str:
     """Build a human-readable description from tirith findings.
 
@@ -3357,6 +3391,7 @@ def check_all_command_guards(command: str, env_type: str,
 
     # Collect warnings that need approval
     warnings = []  # list of (pattern_key, description, is_tirith)
+    tirith_findings = []
 
     session_key = get_current_session_key()
 
@@ -3366,6 +3401,7 @@ def check_all_command_guards(command: str, env_type: str,
     # inspect the explanation and approve if they understand the risk.
     if tirith_result["action"] in {"block", "warn"}:
         findings = tirith_result.get("findings") or []
+        tirith_findings = _sanitize_tirith_findings(findings)
         rule_id = findings[0].get("rule_id", "unknown") if findings else "unknown"
         tirith_key = f"tirith:{rule_id}"
         tirith_desc = _format_tirith_description(tirith_result)
@@ -3471,6 +3507,10 @@ def check_all_command_guards(command: str, env_type: str,
                 # a session tier independently of the permanent tier.
                 "allow_session": not smart_denied_for_owner,
             }
+            if tirith_findings:
+                approval_data["tirith_findings"] = _redact_tirith_findings(
+                    tirith_findings, redact_sensitive_text
+                )
             if smart_denied_for_owner:
                 approval_data["smart_denied"] = True
             decision = _await_gateway_decision(
@@ -3553,6 +3593,10 @@ def check_all_command_guards(command: str, env_type: str,
             "pattern_keys": all_keys,
             "description": _disp_combined_desc,
         }
+        if tirith_findings:
+            pending_data["tirith_findings"] = _redact_tirith_findings(
+                tirith_findings, redact_sensitive_text
+            )
         if smart_denied_for_owner:
             pending_data.update(smart_denied=True, allow_permanent=False)
         submit_pending(session_key, pending_data)
