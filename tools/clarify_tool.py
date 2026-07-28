@@ -126,7 +126,11 @@ CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
         "Ask the user a question when you need clarification, feedback, or a "
-        "decision before proceeding. Supports two modes:\n\n"
+        "decision before proceeding. Write the question and every choice in the "
+        "user's language; when the user is communicating in Chinese, use "
+        "Simplified Chinese. Keep code identifiers, commands, paths, URLs, and "
+        "exact configuration values unchanged when needed for the decision. "
+        "Supports two modes:\n\n"
         "1. **Multiple choice** — provide up to 4 choices. The user picks one "
         "or types their own answer via a 5th 'Other' option.\n"
         "2. **Open-ended** — omit choices entirely. The user types a free-form "
@@ -135,8 +139,8 @@ CLARIFY_SCHEMA = {
         "`choices` array — NEVER enumerate the options inside the `question` "
         "text. The UI renders `choices` as selectable rows; options written "
         "into the question string render as dead prose the user can't pick. "
-        "Right: question='Which deployment target?', choices=['staging', "
-        "'prod']. Wrong: question='Which target? 1) staging 2) prod', choices=[].\n\n"
+        "Right: question='请选择部署环境？', choices=['测试环境', "
+        "'生产环境']. Wrong: question='请选择环境？1）测试环境 2）生产环境', choices=[].\n\n"
         "Use this tool when:\n"
         "- The task is ambiguous and you need the user to choose an approach\n"
         "- You want post-task feedback ('How did that work out?')\n"
@@ -152,9 +156,10 @@ CLARIFY_SCHEMA = {
             "question": {
                 "type": "string",
                 "description": (
-                    "The question itself, and ONLY the question (e.g. 'Which "
-                    "deployment target?'). Do NOT embed the answer options here "
-                    "— pass them as separate elements in `choices`."
+                    "The question itself, and ONLY the question. Write it in "
+                    "the user's language (Simplified Chinese for Chinese users). "
+                    "Do NOT embed the answer options here — pass them as separate "
+                    "elements in `choices`."
                 ),
             },
             "choices": {
@@ -163,10 +168,11 @@ CLARIFY_SCHEMA = {
                 "maxItems": MAX_CHOICES,
                 "description": (
                     "REQUIRED whenever you are presenting selectable options: "
-                    "each distinct option is its own array element (up to 4). "
-                    "The UI renders these as pickable rows and auto-appends an "
-                    "'Other (type your answer)' option. Omit this parameter "
-                    "entirely ONLY for a genuinely open-ended free-text question."
+                    "write every option in the user's language (Simplified Chinese "
+                    "for Chinese users), and make each distinct option its own array "
+                    "element (up to 4). The UI renders these as pickable rows and "
+                    "auto-appends an 'Other (type your answer)' option. Omit this "
+                    "parameter entirely ONLY for a genuinely open-ended free-text question."
                 ),
             },
         },

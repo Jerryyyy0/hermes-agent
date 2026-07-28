@@ -241,6 +241,15 @@ class TestClarifySchema:
         assert "description" in CLARIFY_SCHEMA
         assert len(CLARIFY_SCHEMA["description"]) > 50
 
+    def test_schema_prefers_chinese_for_chinese_users(self):
+        """Clarify arguments should follow the WebUI's Chinese-language policy."""
+        description = CLARIFY_SCHEMA["description"]
+        question = CLARIFY_SCHEMA["parameters"]["properties"]["question"]["description"]
+        choices = CLARIFY_SCHEMA["parameters"]["properties"]["choices"]["description"]
+        assert "Simplified Chinese" in description
+        assert "Simplified Chinese" in question
+        assert "Simplified Chinese" in choices
+
     def test_schema_question_required(self):
         """Question parameter should be required."""
         assert "question" in CLARIFY_SCHEMA["parameters"]["required"]

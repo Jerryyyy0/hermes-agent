@@ -1,21 +1,8 @@
-"""Provider-drift fail-closed guard for cron jobs (#44585).
+"""Cron inference resolution and snapshot compatibility tests.
 
-Background: an UNPINNED cron job follows the global default provider. If that
-global state is changed (e.g. a temporary switch to a paid provider like
-nous/claude-fable-5), the job would silently inherit it on its next tick and
-spend real money — the $7.73 incident.
-
-The fix has two halves:
-  - create_job() snapshots the provider resolution WOULD pick at creation into
-    job["provider_snapshot"] (only for unpinned, agent-backed jobs).
-  - run_job() fails closed when an unpinned job's CURRENTLY-resolved provider
-    differs from that snapshot: it skips the run, makes no paid call, and
-    delivers a loud actionable error.
-
-These tests exercise the full run_job path (real imports, mocked AIAgent +
-resolve_runtime_provider against a temp HERMES_HOME) and the create_job
-snapshot capture. They are load-bearing: without the guard, cases (b) call the
-agent and "succeed" instead of failing closed.
+Unpinned Cron jobs resolve the current global provider and model on every run.
+Creation-time snapshots remain available for audit and old jobs.json files, but
+must never block a run after the global configuration changes.
 """
 
 import sys
@@ -75,9 +62,8 @@ def _run_with_current_provider(job, current_provider, tmp_path):
     return success, output, final_response, error, agent_constructed
 
 
-class TestProviderDriftGuard:
-    def test_a_unpinned_snapshot_matches_runs_normally(self, tmp_path):
-        """(a) Unpinned job whose snapshot == current provider → runs normally."""
+class TestUnpinnedGlobalInference:
+    def test_unpinned_snapshot_matches_runs_normally(self, tmp_path):
         job = _base_job(provider_snapshot="openrouter")
         success, output, final_response, error, agent_constructed = \
             _run_with_current_provider(job, "openrouter", tmp_path)
@@ -87,30 +73,17 @@ class TestProviderDriftGuard:
         assert final_response == "ok"
         assert agent_constructed is True
 
-    def test_b_unpinned_snapshot_differs_fails_closed(self, tmp_path):
-        """(b) Unpinned job whose snapshot != current provider → fail closed.
-
-        The paid call must NOT be made (AIAgent never constructed) and the
-        delivered error must name both providers and tell the user to pin.
-        """
+    def test_unpinned_provider_snapshot_drift_follows_current_global(self, tmp_path):
         job = _base_job(provider_snapshot="openrouter")
         success, output, final_response, error, agent_constructed = \
             _run_with_current_provider(job, "nous", tmp_path)
 
-        # Fail closed: no agent constructed, no inference call.
-        assert agent_constructed is False
-        assert success is False
-        assert error is not None
+        assert success is True
+        assert error is None
+        assert final_response == "ok"
+        assert agent_constructed is True
 
-        # Loud + actionable: names both providers, mentions spend + pinning.
-        blob = f"{error}\n{output}".lower()
-        assert "openrouter" in blob
-        assert "nous" in blob
-        assert "spend" in blob
-        assert "cronjob action=update" in blob
-        assert "44585" in blob
-
-    def test_c_no_snapshot_runs_backcompat(self, tmp_path):
+    def test_no_snapshot_runs_backcompat(self, tmp_path):
         """(c) Pre-existing job with NO provider_snapshot → runs (back-compat).
 
         Even though the current provider differs from anything, a job without a
@@ -274,14 +247,8 @@ def _run_with_current_provider_and_model(job, current_provider, current_model, t
     return success, output, final_response, error, agent_constructed
 
 
-class TestModelDriftGuard:
-    """#44585 C1: model drift on the SAME provider must also fail closed —
-    the incident named a model (claude-fable-5), and an unpinned job reads
-    config.yaml model.default fresh every tick independently of provider."""
-
-    def test_model_drift_same_provider_fails_closed(self, tmp_path):
-        # Provider unchanged (openrouter==openrouter), but the global default
-        # MODEL swapped to a premium model since creation → must fail closed.
+class TestUnpinnedGlobalModel:
+    def test_model_snapshot_drift_follows_current_global(self, tmp_path):
         job = _base_job(
             provider_snapshot="openrouter",
             model_snapshot="llama-3.3-70b-instruct:free",
@@ -290,12 +257,9 @@ class TestModelDriftGuard:
             _run_with_current_provider_and_model(
                 job, "openrouter", "claude-fable-5", tmp_path
             )
-        assert agent_constructed is False, "paid call must not be made on model drift"
-        assert success is False
-        blob = f"{error}\n{output}".lower()
-        assert "claude-fable-5" in blob
-        assert "llama-3.3-70b-instruct:free" in blob
-        assert "44585" in blob
+        assert agent_constructed is True
+        assert success is True
+        assert error is None
 
     def test_model_snapshot_matches_runs(self, tmp_path):
         # Default model unchanged → runs normally.
@@ -334,3 +298,42 @@ class TestModelDriftGuard:
             )
         assert agent_constructed is True
         assert success is True
+
+
+class TestRuntimeResolutionTargetModel:
+    """run_job must resolve the primary provider against the model the job
+    will actually run (per-job pin > env > config default), so providers with
+    model-specific api_mode routing (e.g. OpenCode Zen/Go) pick the mode for
+    the pinned model instead of the stale persisted default."""
+
+    def test_primary_resolution_passes_effective_model(self, tmp_path):
+        job = _base_job(model="my-pinned-model", provider="openrouter")
+        captured = {}
+
+        def _capture(**kwargs):
+            captured.update(kwargs)
+            return {
+                "api_key": "test-key",
+                "base_url": "https://example.invalid/v1",
+                "provider": "openrouter",
+                "api_mode": "chat_completions",
+            }
+
+        fake_db = MagicMock()
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 side_effect=_capture,
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+            run_job(job)
+
+        assert captured.get("target_model") == "my-pinned-model"
+        assert captured.get("requested") == "openrouter"
