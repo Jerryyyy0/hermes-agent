@@ -3041,14 +3041,36 @@ _TIRITH_FINDING_DISPLAY_FIELDS = (
     "title",
     "description",
     "remediation",
+    "command_summary",
+)
+# Stable browser-facing Tirith finding schema for approval payloads.
+# Canonical policy still uses English `description` / `pattern_key(s)`; these
+# fields are display-only and may be redacted before notify/pending mirror.
+
+_PIPE_TO_INTERPRETER_DETAIL_RE = re.compile(
+    r"Command pipes output from '([^']+)' directly to interpreter '([^']+)'\."
 )
 
 
-def _sanitize_tirith_findings(findings) -> list[dict[str, str]]:
-    """Keep only stable, display-safe fields from Tirith findings.
+def _tirith_command_summary(finding: dict) -> str:
+    """Return a stable command summary without exposing Tirith prose as schema."""
+    explicit = str(finding.get("command_summary") or "").strip()
+    if explicit:
+        return explicit
+    description = str(finding.get("description") or "").strip()
+    match = _PIPE_TO_INTERPRETER_DETAIL_RE.search(description)
+    if match:
+        producer, interpreter = match.groups()
+        return f"{producer} | {interpreter}"
+    return ""
 
-    This is an additive approval-payload field for browser clients. Canonical
-    approval keys and descriptions remain the source of truth for policy.
+
+def _sanitize_tirith_findings(findings) -> list[dict[str, str]]:
+    """Keep stable, display-safe fields from Tirith findings.
+
+    This additive approval-payload field is the producer contract for browser
+    clients. Canonical approval keys and descriptions remain the source of
+    truth for policy and persistence.
     """
     sanitized = []
     for finding in findings or []:
@@ -3059,6 +3081,9 @@ def _sanitize_tirith_findings(findings) -> list[dict[str, str]]:
             for key in _TIRITH_FINDING_DISPLAY_FIELDS
             if finding.get(key) is not None and str(finding[key]).strip()
         }
+        command_summary = _tirith_command_summary(finding)
+        if command_summary:
+            item["command_summary"] = command_summary
         if item:
             sanitized.append(item)
     return sanitized

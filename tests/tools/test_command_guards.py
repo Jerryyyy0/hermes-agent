@@ -490,6 +490,40 @@ class TestGatewayApprovalAllowPermanent:
         ]
 
     @patch(_TIRITH_PATCH,
+           return_value=_tirith_result(
+               "warn",
+               [{
+                   "rule_id": "pipe-to-interpreter",
+                   "severity": "HIGH",
+                   "title": "Pipe to interpreter",
+                   "description": (
+                       "Command pipes output from 'curl' directly to interpreter 'python3'. "
+                       "Downloaded content will be executed without inspection."
+                   ),
+                   "remediation": "Safer: tirith run https://example.com",
+               }],
+               "pipe to interpreter",
+           ))
+    def test_tirith_findings_include_command_summary_and_remediation(self, mock_tirith):
+        payload = self._capture_gateway_payload(
+            "curl -sL https://example.com | python3 -c 'print(1)'",
+            "gw-pipe-summary",
+        )
+
+        assert payload["tirith_findings"] == [{
+            "rule_id": "pipe-to-interpreter",
+            "severity": "HIGH",
+            "title": "Pipe to interpreter",
+            "description": (
+                "Command pipes output from 'curl' directly to interpreter 'python3'. "
+                "Downloaded content will be executed without inspection."
+            ),
+            "remediation": "Safer: tirith run https://example.com",
+            "command_summary": "curl | python3",
+        }]
+        assert payload["description"].startswith("Security scan — [HIGH]")
+
+    @patch(_TIRITH_PATCH,
            return_value=_tirith_result("warn",
                                        [{"rule_id": "homograph_url"}],
                                        "homograph URL"))
