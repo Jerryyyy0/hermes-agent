@@ -290,7 +290,8 @@ if [ "$LIST_ONLY" = true ]; then
 fi
 
 if [ -e "$OUTPUT" ]; then
-    die "refusing to overwrite existing file: $OUTPUT"
+    log "overwriting existing file: $OUTPUT"
+    rm -f "$OUTPUT"
 fi
 
 log "packaging $PROJECT_NAME ($MODE mode, lean=$LEAN)"
