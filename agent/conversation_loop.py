@@ -25,7 +25,7 @@ import ssl
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.conversation_compression import conversation_history_after_compression
@@ -51,6 +51,7 @@ from agent.message_sanitization import (
     _strip_images_from_messages,
     _strip_non_ascii,
 )
+from agent.message_semantics import mark_internal_scaffold
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
     _estimate_tools_tokens_rough,
@@ -596,6 +597,7 @@ def run_conversation(
     persist_user_message: Optional[Any] = None,
     persist_user_timestamp: Optional[float] = None,
     moa_config: Optional[dict[str, Any]] = None,
+    user_message_metadata: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Run a complete conversation with tool calling until completion.
@@ -648,6 +650,7 @@ def run_conversation(
         stream_callback,
         persist_user_message,
         persist_user_timestamp,
+        user_message_metadata=user_message_metadata,
         restore_or_build_system_prompt=_restore_or_build_system_prompt,
         install_safe_stdio=_install_safe_stdio,
         sanitize_surrogates=_sanitize_surrogates,
@@ -2102,10 +2105,10 @@ def run_conversation(
                                 _continue_content = _get_continuation_prompt(
                                     _is_partial_stream_stub, _dropped_tools
                                 )
-                                continue_msg = {
+                                continue_msg = mark_internal_scaffold({
                                     "role": "user",
                                     "content": _continue_content,
-                                }
+                                }, "length_continuation")
                                 messages.append(continue_msg)
                                 agent._session_messages = messages
                                 _retry.restart_with_length_continuation = True
@@ -4706,10 +4709,10 @@ def run_conversation(
                             and _last_msg.get("role") == "assistant"
                         )
                         if not _already_nudged and _last_is_assistant:
-                            messages.append({
+                            messages.append(mark_internal_scaffold({
                                 "role": "user",
                                 "content": _CODEX_INCOMPLETE_NUDGE,
-                            })
+                            }, "codex_incomplete_nudge"))
                     if not agent.quiet_mode:
                         agent._vprint(f"{agent.log_prefix}↻ Codex response incomplete; continuing turn ({agent._codex_incomplete_retries}/3)")
                     # Surface the continuation on the live spinner/status line
@@ -5312,17 +5315,20 @@ def run_conversation(
                         # APIs reject as an invalid sequence.
                         _nudge_msg = agent._build_assistant_message(assistant_message, finish_reason)
                         _nudge_msg["content"] = "(empty)"
-                        _nudge_msg["_empty_recovery_synthetic"] = True
+                        mark_internal_scaffold(
+                            _nudge_msg,
+                            "empty_response_recovery",
+                            legacy_flag="_empty_recovery_synthetic",
+                        )
                         messages.append(_nudge_msg)
-                        messages.append({
+                        messages.append(mark_internal_scaffold({
                             "role": "user",
                             "content": (
                                 "You just executed tool calls but returned an "
                                 "empty response. Please process the tool "
                                 "results above and continue with the task."
                             ),
-                            "_empty_recovery_synthetic": True,
-                        })
+                        }, "empty_response_recovery", legacy_flag="_empty_recovery_synthetic"))
                         continue
 
                     # ── Thinking-only prefill continuation ──────────
@@ -5354,7 +5360,11 @@ def run_conversation(
                         interim_msg = agent._build_assistant_message(
                             assistant_message, "incomplete"
                         )
-                        interim_msg["_thinking_prefill"] = True
+                        mark_internal_scaffold(
+                            interim_msg,
+                            "thinking_prefill",
+                            legacy_flag="_thinking_prefill",
+                        )
                         messages.append(interim_msg)
                         agent._session_messages = messages
                         continue
@@ -5436,7 +5446,11 @@ def run_conversation(
                     # "continue" turns replay assistant("(empty)") as if it
                     # were a meaningful model response, which can keep long
                     # tool-heavy sessions stuck in empty-response loops.
-                    assistant_msg["_empty_terminal_sentinel"] = True
+                    mark_internal_scaffold(
+                        assistant_msg,
+                        "empty_response_recovery",
+                        legacy_flag="_empty_terminal_sentinel",
+                    )
                     messages.append(assistant_msg)
 
                     if reasoning_text:
@@ -5494,17 +5508,20 @@ def run_conversation(
                     )
                 ):
                     codex_ack_continuations += 1
-                    interim_msg = agent._build_assistant_message(assistant_message, "incomplete")
+                    interim_msg = mark_internal_scaffold(
+                        agent._build_assistant_message(assistant_message, "incomplete"),
+                        "intent_ack_continuation",
+                    )
                     messages.append(interim_msg)
                     agent._emit_interim_assistant_message(interim_msg)
 
-                    continue_msg = {
+                    continue_msg = mark_internal_scaffold({
                         "role": "user",
                         "content": (
                             "[System: Continue now. Execute the required tool calls and only "
                             "send your final answer after completing the task.]"
                         ),
-                    }
+                    }, "intent_ack_continuation")
                     messages.append(continue_msg)
                     agent._session_messages = messages
                     # An acknowledgment is explicitly non-final. Do not let its
@@ -5563,22 +5580,24 @@ def run_conversation(
                         getattr(agent, "_verification_stop_nudges", 0) + 1
                     )
                     final_msg["finish_reason"] = "verification_required"
-                    # The assistant response is real content — persist it and
-                    # emit to the UI as an interim message so the user sees the
-                    # attempted final answer before the verification loop runs.
-                    # Only the nudge is flagged synthetic so it gets stripped
-                    # from the durable transcript (#65919 §7).
+                    # This candidate exists only to drive the verification
+                    # continuation. Keep its original content in model memory,
+                    # but do not persist or emit it as a visible answer.
+                    mark_internal_scaffold(
+                        final_msg,
+                        "verification_stop",
+                        legacy_flag="_verification_stop_synthetic",
+                    )
                     agent._emit_interim_assistant_message(final_msg)
                     messages.append(final_msg)
                     try:
                         agent._flush_messages_to_session_db(messages, conversation_history)
                     except Exception:
                         logger.debug("verify-on-stop interim flush failed", exc_info=True)
-                    messages.append({
+                    messages.append(mark_internal_scaffold({
                         "role": "user",
                         "content": _verify_nudge,
-                        "_verification_stop_synthetic": True,
-                    })
+                    }, "verification_stop", legacy_flag="_verification_stop_synthetic"))
                     agent._session_messages = messages
                     # Run the verification-stop loop silently — the nudge is an
                     # internal turn that should not add noise to the user's
@@ -5634,22 +5653,21 @@ def run_conversation(
                 if _verify_nudge2:
                     agent._pre_verify_nudges = _attempt + 1
                     final_msg["finish_reason"] = "verify_hook_continue"
-                    # The assistant response is real content — persist it and
-                    # emit to the UI as an interim message so the user sees the
-                    # attempted final answer before the pre_verify loop runs.
-                    # Only the nudge is flagged synthetic so it gets stripped
-                    # from the durable transcript (#65919 §7).
+                    mark_internal_scaffold(
+                        final_msg,
+                        "pre_verify",
+                        legacy_flag="_pre_verify_synthetic",
+                    )
                     agent._emit_interim_assistant_message(final_msg)
                     messages.append(final_msg)
                     try:
                         agent._flush_messages_to_session_db(messages, conversation_history)
                     except Exception:
                         logger.debug("pre_verify interim flush failed", exc_info=True)
-                    messages.append({
+                    messages.append(mark_internal_scaffold({
                         "role": "user",
                         "content": _verify_nudge2,
-                        "_pre_verify_synthetic": True,
-                    })
+                    }, "pre_verify", legacy_flag="_pre_verify_synthetic"))
                     agent._session_messages = messages
                     logger.debug("pre_verify nudge issued (attempt %d)",
                                  agent._pre_verify_nudges)
@@ -5682,13 +5700,15 @@ def run_conversation(
                         getattr(agent, "_kanban_stop_nudges", 0) + 1
                     )
                     final_msg["finish_reason"] = "kanban_terminal_required"
-                    final_msg["_kanban_stop_synthetic"] = True
-                    messages.append(final_msg)
-                    messages.append({
+                    messages.append(mark_internal_scaffold(
+                        final_msg,
+                        "kanban_stop",
+                        legacy_flag="_kanban_stop_synthetic",
+                    ))
+                    messages.append(mark_internal_scaffold({
                         "role": "user",
                         "content": _kanban_nudge,
-                        "_kanban_stop_synthetic": True,
-                    })
+                    }, "kanban_stop", legacy_flag="_kanban_stop_synthetic"))
                     agent._session_messages = messages
                     logger.info(
                         "kanban stop-loop nudge issued (attempt %d) task=%s",

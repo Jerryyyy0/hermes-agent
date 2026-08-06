@@ -215,12 +215,17 @@ from agent.tool_dispatch_helpers import (
     _trajectory_normalize_msg,  # noqa: F401  # re-exported for tests that `from run_agent import _trajectory_normalize_msg`
 )
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname, env_float, is_truthy_value, model_forces_max_completion_tokens
+from agent.message_semantics import (
+    is_context_anchor,
+    is_internal_scaffold,
+    log_message_semantics,
+)
 
 
-# Internal flags that mark a message as ephemeral empty-response/prefill
-# recovery scaffolding: the synthetic assistant "(empty)" turn and user nudge
-# injected after an empty response, the terminal "(empty)" sentinel, and the
-# thinking-only prefill placeholder. These exist only to drive the next API
+# Legacy flags that older clients recognize on ephemeral empty-response/prefill
+# recovery scaffolding. New producers additionally stamp the authoritative
+# ``_hermes_message_class=internal_scaffold`` / kind pair through
+# ``agent.message_semantics``. These messages exist only to drive the next API
 # retry; the in-memory loop pops them before appending the real response.
 # Persistence must mirror that, otherwise an append-only flush can commit them
 # to the session store and a resumed session replays synthetic "(empty)"/nudge
@@ -245,9 +250,7 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """Return True when ``msg`` is internal recovery scaffolding that must never
     be persisted to the durable transcript (SQLite session store or JSON log)."""
-    return isinstance(msg, dict) and any(
-        msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS
-    )
+    return is_internal_scaffold(msg)
 
 
 _MAX_TOOL_WORKERS = 8
@@ -1925,6 +1928,9 @@ class AIAgent:
                 # context. Skip regardless of position: an answered nudge leaves
                 # the synthetic pair buried mid-list, not just at the tail.
                 if _is_ephemeral_scaffolding(msg):
+                    log_message_semantics(
+                        "persistence_skip", msg, session_id=self.session_id,
+                    )
                     continue
                 if msg.get(_DB_PERSISTED_MARKER):
                     continue
@@ -2044,7 +2050,17 @@ class AIAgent:
                     codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
                     timestamp=_row_timestamp,
                     api_content=_row_api_content,
+                    hermes_message_class=(
+                        msg.get("_hermes_message_class") if is_context_anchor(msg) else None
+                    ),
+                    hermes_scaffold_kind=(
+                        msg.get("_hermes_scaffold_kind") if is_context_anchor(msg) else None
+                    ),
                 )
+                if is_context_anchor(msg):
+                    log_message_semantics(
+                        "persistence_write", msg, session_id=self.session_id,
+                    )
                 msg[_DB_PERSISTED_MARKER] = True
             # The intrinsic markers are now the sole source of truth. Reset the
             # one-shot seed so no id() outlives this flush to alias a message
@@ -5081,6 +5097,11 @@ class AIAgent:
         cb = getattr(self, "interim_assistant_callback", None)
         if cb is None or not isinstance(assistant_msg, dict):
             return
+        if is_internal_scaffold(assistant_msg):
+            log_message_semantics(
+                "stream_skip", assistant_msg, session_id=self.session_id,
+            )
+            return
         commentary_parts = self._extract_codex_interim_visible_parts(assistant_msg)
         undelivered_parts: List[str] = []
         pending_keys: set[str] = set()
@@ -6393,6 +6414,7 @@ class AIAgent:
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
         moa_config: Optional[dict[str, Any]] = None,
+        user_message_metadata: Optional[dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         from agent.aux_accounting import (
@@ -6435,6 +6457,7 @@ class AIAgent:
                     persist_user_message,
                     persist_user_timestamp=persist_user_timestamp,
                     moa_config=moa_config,
+                    user_message_metadata=user_message_metadata,
                 )
             finally:
                 reset_accounting_context(acct_token)

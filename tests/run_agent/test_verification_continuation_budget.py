@@ -147,8 +147,8 @@ def test_later_verified_response_supersedes_pending_report(agent, monkeypatch):
     agent._handle_max_iterations.assert_not_called()
 
 
-def test_multiple_verification_retries_publish_each_candidate_once(agent, monkeypatch):
-    """Multiple verification retries should publish each candidate once, in order."""
+def test_multiple_verification_retries_do_not_publish_candidates(agent, monkeypatch):
+    """Verification candidates are internal until a later final answer exists."""
     agent.max_iterations = 3
     agent.iteration_budget.max_total = 3
     answers = iter([
@@ -175,8 +175,9 @@ def test_multiple_verification_retries_publish_each_candidate_once(agent, monkey
     ):
         result = agent.run_conversation("edit changed.py")
 
-    # Each candidate was emitted as an interim message, in order.
-    assert emitted == ["candidate one", "candidate two"]
+    # The candidates remain in the model loop, but must not become ordinary
+    # interim/SSE assistant output. Only the unmarked final reply is visible.
+    assert emitted == []
     # The final response is the last candidate.
     assert result["final_response"] == "candidate three"
     assert result["turn_exit_reason"] == "text_response(finish_reason=stop)"
@@ -211,13 +212,8 @@ def test_verification_false_finalizes_candidate_once(agent, monkeypatch):
     agent._handle_max_iterations.assert_not_called()
 
 
-def test_verify_on_stop_emits_interim_response_to_ui(agent, monkeypatch):
-    """The verify-on-stop path must emit the full response to the UI callback.
-
-    With no streaming set up in this test, _interim_content_was_streamed
-    returns False, so already_streamed is False — the callback reports
-    content the UI has not seen yet.
-    """
+def test_verify_on_stop_does_not_emit_internal_candidate_to_ui(agent, monkeypatch):
+    """The verify-on-stop candidate is not a visible assistant response."""
     agent._interruptible_api_call = lambda _kwargs: _response("composed report")
     agent._handle_max_iterations = MagicMock(return_value="replacement summary")
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
@@ -235,10 +231,7 @@ def test_verify_on_stop_emits_interim_response_to_ui(agent, monkeypatch):
     ):
         result = agent.run_conversation("edit changed.py")
 
-    # The callback was called with the full response text and already_streamed=False
-    assert len(callback_calls) == 1
-    assert callback_calls[0]["text"] == "composed report"
-    assert callback_calls[0]["already_streamed"] is False
+    assert callback_calls == []
 
     # The candidate persists as the final response.
     assert result["final_response"] == "composed report"
@@ -311,9 +304,9 @@ def test_streamed_verification_candidate_reused_marked_previewed(agent, monkeypa
     ):
         result = agent.run_conversation("edit changed.py")
 
-    # The candidate was already streamed, so the callback reports already_streamed=True.
-    assert len(callback_calls) == 1
-    assert callback_calls[0]["already_streamed"] is True
+    # The candidate is an internal scaffold, so the completed-message callback
+    # never creates an ordinary assistant/SSE event for it.
+    assert callback_calls == []
     # The candidate is reused as the final response.
     assert result["final_response"] == "composed report"
     # CRITICAL: response_previewed must be True — the reused candidate was
