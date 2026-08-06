@@ -212,19 +212,30 @@ def _media_cache_roots() -> list:
 
     The only host paths vision may read under a non-local backend: gateway-
     downloaded inbound media and the tools' own URL-download temp dirs. Covers
-    the consolidated ``cache/`` layout and the legacy flat directories.
+    the consolidated ``cache/`` layout and the legacy flat directories, plus
+    the WebUI chat-upload inbox (``~/.hermes/webui/attachments/<sid>/``) so
+    ``vision_analyze`` can host-read user-uploaded images without an active
+    sandbox session — consistent with the native-multimodal path in webui
+    ``api/upload._attachment_root()`` (streaming Stage-361 fix).
     """
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    return [
+    roots = [
         home / "cache",  # cache/images, cache/vision, cache/video(s), cache/audio
         home / "image_cache",
         home / "audio_cache",
         home / "video_cache",
         home / "temp_vision_images",
         home / "temp_video_files",
+        home / "webui" / "attachments",  # webui chat upload inbox (api/upload._attachment_root default)
     ]
+    # Mirrors api/upload._attachment_root(): an explicit HERMES_WEBUI_ATTACHMENT_DIR
+    # override relocates the inbox — honour it here too.
+    override = os.getenv("HERMES_WEBUI_ATTACHMENT_DIR", "").strip()
+    if override:
+        roots.append(Path(override).expanduser())
+    return roots
 
 
 def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
