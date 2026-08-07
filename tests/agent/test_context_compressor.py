@@ -393,6 +393,43 @@ class TestCompress:
         # original content is present in either case.
         assert msgs[-2]["content"] in result[-2]["content"]
 
+    def test_protected_adjacent_user_turns_remain_distinct(self):
+        """Compression may summarize history, but not rewrite real tail turns."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(
+                model="test/model",
+                protect_first_n=1,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "old request"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "middle request"},
+            {"role": "assistant", "content": "middle reply"},
+            {
+                "role": "user",
+                "content": "first adjacent request",
+                "api_content": "first request with context",
+            },
+            {
+                "role": "user",
+                "content": "second adjacent request",
+                "api_content": "second request with context",
+            },
+        ]
+
+        with patch(
+            "agent.context_compressor.call_llm",
+            side_effect=RuntimeError("no provider"),
+        ):
+            compressed = c.compress(messages, force=True)
+
+        assert compressed[-2:] == messages[-2:]
+        assert messages[-2]["content"] == "first adjacent request"
+        assert messages[-1]["content"] == "second adjacent request"
+
     def test_compress_strips_db_persisted_from_assembled_messages(self, compressor):
         """Regression for #57491: shallow copies must not carry flush markers."""
         msgs = [

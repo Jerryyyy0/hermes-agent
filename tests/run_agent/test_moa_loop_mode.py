@@ -430,6 +430,25 @@ def test_reference_messages_drops_empty_user_turns():
     assert view[-1]["role"] == "user"
 
 
+def test_reference_messages_merge_adjacent_users_in_provider_view():
+    from agent.moa_loop import _reference_messages
+
+    canonical = [
+        {"role": "user", "content": "first request", "_turn_key": "turn:1"},
+        {"role": "user", "content": "second request", "_turn_key": "turn:2"},
+    ]
+
+    view = _reference_messages(canonical)
+
+    assert view == [
+        {"role": "user", "content": "first request\n\nsecond request"}
+    ]
+    assert [message["content"] for message in canonical] == [
+        "first request",
+        "second request",
+    ]
+
+
 def test_run_reference_prepends_advisory_system_prompt(monkeypatch):
     """Each reference call gets the advisory-role system prompt first.
 

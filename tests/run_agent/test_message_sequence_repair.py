@@ -78,7 +78,7 @@ def test_drop_scaffolding_handles_multiple_parallel_tool_results():
 
 # ── _repair_message_sequence ───────────────────────────────────────────────
 
-def test_repair_merges_consecutive_user_messages():
+def test_repair_preserves_consecutive_user_messages_for_durable_transcript():
     agent = _bare_agent()
     messages = [
         {"role": "user", "content": "first"},
@@ -87,13 +87,14 @@ def test_repair_merges_consecutive_user_messages():
 
     repairs = AIAgent._repair_message_sequence(agent, messages)
 
-    assert repairs == 1
-    assert len(messages) == 1
-    assert messages[0]["role"] == "user"
-    assert messages[0]["content"] == "first\n\nsecond"
+    assert repairs == 0
+    assert messages == [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
 
 
-def test_repair_preserves_user_content_when_one_side_empty():
+def test_repair_preserves_empty_consecutive_user_message_for_durable_transcript():
     agent = _bare_agent()
     messages = [
         {"role": "user", "content": ""},
@@ -102,7 +103,10 @@ def test_repair_preserves_user_content_when_one_side_empty():
 
     AIAgent._repair_message_sequence(agent, messages)
 
-    assert messages == [{"role": "user", "content": "real message"}]
+    assert messages == [
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "real message"},
+    ]
 
 
 def test_repair_does_not_rewind_ongoing_dialog_tool_pair():
@@ -315,9 +319,9 @@ def test_cursor_clamped_when_compaction_shrinks_below_cursor():
 
     repairs = repair_message_sequence_with_cursor(agent, messages)
 
-    assert repairs == 1
-    assert len(messages) == 1
-    assert agent._last_flushed_db_idx == 1
+    assert repairs == 0
+    assert len(messages) == 2
+    assert agent._last_flushed_db_idx == 2
 
 
 def test_cursor_rewinds_when_compaction_happens_before_cursor():
@@ -333,11 +337,9 @@ def test_cursor_rewinds_when_compaction_happens_before_cursor():
 
     repairs = repair_message_sequence_with_cursor(agent, messages)
 
-    assert repairs == 1
-    assert len(messages) == 2
-    # Cursor must now point at the assistant (index 1), not stay at 2 —
-    # min(2, len=2) would leave it at 2 and the flush would skip it.
-    assert agent._last_flushed_db_idx == 1
+    assert repairs == 0
+    assert len(messages) == 3
+    assert agent._last_flushed_db_idx == 2
     assert messages[agent._last_flushed_db_idx] is unflushed_assistant
 
 
@@ -365,7 +367,7 @@ def test_cursor_helper_safe_without_cursor_attribute():
 
     repairs = repair_message_sequence_with_cursor(agent, messages)
 
-    assert repairs == 1
+    assert repairs == 0
     assert not hasattr(agent, "_last_flushed_db_idx")
 
 

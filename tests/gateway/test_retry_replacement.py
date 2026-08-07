@@ -68,6 +68,67 @@ async def test_gateway_retry_replaces_last_user_turn_in_transcript(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_gateway_retry_preserves_adjacent_real_users_and_api_content(
+    tmp_path, monkeypatch
+):
+    import hermes_state
+    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+
+    config = GatewayConfig()
+    store = SessionStore(sessions_dir=tmp_path, config=config)
+    session_id = "retry_adjacent_users"
+    store._db.create_session(session_id=session_id, source="test")
+    store._db.append_message(session_id, "user", "first question")
+    store._db.append_message(session_id, "assistant", "first answer")
+    store._db.append_message(
+        session_id,
+        "user",
+        "unanswered request",
+        api_content="unanswered request with workspace context",
+    )
+    store._db.append_message(
+        session_id,
+        "user",
+        "retry this request",
+        api_content="retry request with attachment context",
+    )
+    store._db.append_message(session_id, "assistant", "old answer")
+
+    gateway = GatewayRunner.__new__(GatewayRunner)
+    gateway.config = config
+    gateway.session_store = store
+    session_entry = MagicMock(session_id=session_id)
+    session_entry.last_prompt_tokens = 111
+    gateway.session_store.get_or_create_session = MagicMock(
+        return_value=session_entry
+    )
+
+    async def fake_handle_message(event):
+        store.append_to_transcript(
+            session_id, {"role": "user", "content": event.text}
+        )
+        store.append_to_transcript(
+            session_id, {"role": "assistant", "content": "new answer"}
+        )
+        return "new answer"
+
+    gateway._handle_message = AsyncMock(side_effect=fake_handle_message)
+
+    await gateway._handle_retry_command(
+        MessageEvent(text="/retry", message_type=MessageType.TEXT, source=MagicMock())
+    )
+
+    transcript = store._db.get_messages_as_conversation(session_id)
+    user_rows = [message for message in transcript if message["role"] == "user"]
+    assert [message["content"] for message in user_rows] == [
+        "first question",
+        "unanswered request",
+        "retry this request",
+    ]
+    assert user_rows[1]["api_content"] == "unanswered request with workspace context"
+
+
+@pytest.mark.asyncio
 async def test_gateway_retry_replays_original_text_not_retry_command(tmp_path):
     config = MagicMock()
     config.sessions_dir = tmp_path
