@@ -26,6 +26,11 @@ import time
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
+from agent.message_semantics import (
+    is_context_anchor,
+    is_internal_scaffold,
+    log_message_semantics,
+)
 from agent.message_sanitization import _sanitize_surrogates
 from hermes_constants import get_hermes_home
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
@@ -910,7 +915,9 @@ CREATE TABLE IF NOT EXISTS messages (
     observed INTEGER DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     compacted INTEGER NOT NULL DEFAULT 0,
-    api_content TEXT
+    api_content TEXT,
+    hermes_message_class TEXT,
+    hermes_scaffold_kind TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_model_usage (
@@ -4249,6 +4256,8 @@ class SessionDB:
         effect_disposition: Optional[str] = None,
         timestamp: Any = None,
         api_content: Optional[str] = None,
+        hermes_message_class: Optional[str] = None,
+        hermes_scaffold_kind: Optional[str] = None,
     ) -> int:
         """
         Append a message to a session. Returns the message row ID.
@@ -4270,6 +4279,15 @@ class SessionDB:
         from every outgoing payload anyway, so the scrubbed form IS the
         wire bytes).
         """
+        semantic_message = {
+            "role": role,
+            "content": content,
+            "_hermes_message_class": hermes_message_class,
+            "_hermes_scaffold_kind": hermes_scaffold_kind,
+        }
+        if is_internal_scaffold(semantic_message):
+            log_message_semantics("persistence_skip", semantic_message, session_id=session_id)
+            return 0
         # Serialize structured fields to JSON before entering the write txn
         reasoning_details_json = (
             json.dumps(reasoning_details)
@@ -4316,8 +4334,9 @@ class SessionDB:
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
-                   codex_message_items, platform_message_id, observed, active, api_content)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   codex_message_items, platform_message_id, observed, active, api_content,
+                   hermes_message_class, hermes_scaffold_kind)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     role,
@@ -4338,6 +4357,8 @@ class SessionDB:
                     1 if observed else 0,
                     1,
                     _scrub_surrogates(api_content) if isinstance(api_content, str) else None,
+                    _scrub_surrogates(hermes_message_class) if isinstance(hermes_message_class, str) else None,
+                    _scrub_surrogates(hermes_scaffold_kind) if isinstance(hermes_scaffold_kind, str) else None,
                 ),
             )
             msg_id = cursor.lastrowid
@@ -4356,7 +4377,12 @@ class SessionDB:
                 )
             return msg_id
 
-        return self._execute_write(_do)
+        message_id = self._execute_write(_do)
+        if is_context_anchor(semantic_message):
+            log_message_semantics(
+                "persistence_write", semantic_message, session_id=session_id,
+            )
+        return message_id
 
     def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.
@@ -4371,6 +4397,9 @@ class SessionDB:
         inserted = 0
         tool_calls_total = 0
         for msg in messages:
+            if is_internal_scaffold(msg):
+                log_message_semantics("persistence_skip", msg, session_id=session_id)
+                continue
             role = msg.get("role", "unknown")
             tool_calls = msg.get("tool_calls")
             message_timestamp = now_ts
@@ -4421,8 +4450,9 @@ class SessionDB:
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
-                   codex_message_items, platform_message_id, observed, active, api_content)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   codex_message_items, platform_message_id, observed, active, api_content,
+                   hermes_message_class, hermes_scaffold_kind)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     role,
@@ -4443,8 +4473,14 @@ class SessionDB:
                     1 if msg.get("observed") else 0,
                     1,
                     _scrub_surrogates(api_content) if isinstance(api_content, str) else None,
+                    _scrub_surrogates(msg.get("_hermes_message_class")),
+                    _scrub_surrogates(msg.get("_hermes_scaffold_kind")),
                 ),
             )
+            if is_context_anchor(msg):
+                log_message_semantics(
+                    "persistence_write", msg, session_id=session_id,
+                )
             inserted += 1
             if tool_calls is not None:
                 tool_calls_total += (
@@ -4972,7 +5008,7 @@ class SessionDB:
                 "SELECT role, content, tool_call_id, tool_calls, tool_name, effect_disposition, "
                 "finish_reason, reasoning, reasoning_content, reasoning_details, "
                 "codex_reasoning_items, codex_message_items, platform_message_id, observed, timestamp, "
-                "api_content "
+                "api_content, hermes_message_class, hermes_scaffold_kind "
                 f"FROM messages WHERE session_id IN ({placeholders})"
                 # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
                 # append_message stamps rows with time.time(), which is not
@@ -5000,7 +5036,7 @@ class SessionDB:
         "role, content, tool_call_id, tool_calls, tool_name, effect_disposition, "
         "finish_reason, reasoning, reasoning_content, reasoning_details, "
         "codex_reasoning_items, codex_message_items, platform_message_id, observed, timestamp, "
-        "api_content"
+        "api_content, hermes_message_class, hermes_scaffold_kind"
     )
 
     def _rows_to_conversation(
@@ -5032,6 +5068,10 @@ class SessionDB:
             # re-introduce the divergence it exists to remove.
             if row["api_content"]:
                 msg["api_content"] = row["api_content"]
+            if row["hermes_message_class"]:
+                msg["_hermes_message_class"] = row["hermes_message_class"]
+            if row["hermes_scaffold_kind"]:
+                msg["_hermes_scaffold_kind"] = row["hermes_scaffold_kind"]
             if row["timestamp"]:
                 msg["timestamp"] = row["timestamp"]
             if row["tool_call_id"]:

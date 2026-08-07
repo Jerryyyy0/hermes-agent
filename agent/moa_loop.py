@@ -15,6 +15,7 @@ from typing import Any
 
 from agent.auxiliary_client import call_llm
 from agent.message_content import flatten_message_text
+from agent.message_sanitization import merge_adjacent_user_messages_for_provider
 from agent.transports import get_transport
 
 logger = logging.getLogger(__name__)
@@ -591,6 +592,8 @@ def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 # keep it as advisory context on its own assistant-role line.
                 rendered.append({"role": "assistant", "content": block})
         # Any other role is ignored.
+
+    rendered = merge_adjacent_user_messages_for_provider(rendered)
 
     # End on a user turn: append a synthetic advisory request rather than
     # deleting the agent's latest assistant context. This satisfies Anthropic's

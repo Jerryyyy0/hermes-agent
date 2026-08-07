@@ -31,6 +31,32 @@ def _contents(db, session_id=SESSION_ID):
 
 
 class TestIdentityFlush:
+    def test_consecutive_real_user_turns_persist_as_distinct_rows(self):
+        """Provider alternation repair must not overwrite durable user intent."""
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SessionDB(db_path=Path(tmpdir) / "t.db")
+            try:
+                agent = _make_agent(db)
+                weather_request = "帮我设置定时任务，每三分钟获取今日杭州天气，并生成一个 Markdown 文件。"
+                presentation_request = (
+                    "[Workspace::v1: /tmp/workspace]\n"
+                    "请根据大纲制作 PPT 讲稿和 HTML 演示稿。\n"
+                    "[Attached files: 集团简介.docx]"
+                )
+                messages = [
+                    {"role": "user", "content": weather_request, "_turn_key": "turn:3"},
+                    {"role": "user", "content": presentation_request, "_turn_key": "turn:4"},
+                ]
+
+                assert agent._repair_message_sequence(messages) == 0
+                agent._flush_messages_to_session_db(messages, [])
+
+                assert _contents(db) == [weather_request, presentation_request]
+            finally:
+                db.close()
+
     def test_repair_shrunk_messages_below_history_length_still_persists_assistant(self):
         """When repair shortens messages below conversation_history, don't slice empty."""
         from hermes_state import SessionDB

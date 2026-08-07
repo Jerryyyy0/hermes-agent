@@ -2598,6 +2598,8 @@ class SessionStore:
             # any gateway-side persistence path or the next turn's
             # replay diverges at this row.
             api_content=extract_api_content_sidecar(message),
+            hermes_message_class=message.get("_hermes_message_class"),
+            hermes_scaffold_kind=message.get("_hermes_scaffold_kind"),
         )
 
     # Maximum in-memory pending messages per session before dropping the

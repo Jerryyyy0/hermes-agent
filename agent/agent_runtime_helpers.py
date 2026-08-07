@@ -38,7 +38,7 @@ from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_res
 from agent.trajectory import convert_scratchpad_to_think
 from agent.credential_pool import STATUS_EXHAUSTED
 from agent.error_classifier import FailoverReason
-from agent.turn_context import drop_stale_api_content
+from agent.message_sanitization import merge_adjacent_user_messages_for_provider
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -465,11 +465,10 @@ def note_turn_persisted(agent):
 def repair_message_sequence(agent, messages: List[Dict]) -> int:
     """Collapse malformed role-alternation left in the live history.
 
-    Providers (OpenAI, OpenRouter, Anthropic) expect strict alternation:
-    after the system message, user/tool alternates with assistant, with
-    no two consecutive user messages and no tool-result that doesn't
-    follow an assistant-with-tool_calls. Violations cause silent empty
-    responses on most providers, which triggers the empty-retry loop.
+    Providers (OpenAI, OpenRouter, Anthropic) expect strict alternation in
+    their API input. This canonical-history repair only handles structural
+    tool and assistant corruption; provider-only user coalescing runs after
+    the API copy is built.
 
     This runs right before the API call as a defensive belt — by the
     time it fires, the scaffolding strip should already have prevented
@@ -492,8 +491,8 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
          resumed histories. Refs #29148, #49147.
       1. Stray ``tool`` messages whose ``tool_call_id`` doesn't match
          any preceding assistant tool_call — dropped.
-      2. Consecutive ``user`` messages — merged with newline separator
-         so no user input is lost.
+      2. Consecutive ``user`` messages are left intact. They may be separate
+         real user turns; provider-only request shaping coalesces its own copy.
 
     Deliberately does NOT rewind orphan ``assistant(tool_calls)+tool``
     pairs that precede a user message — that pattern IS valid when the
@@ -642,41 +641,12 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
                 known_tool_ids = set()
             filtered.append(msg)
 
-    # Pass 2: merge consecutive user messages. Preserves all user input
-    # so nothing the user typed is lost.
-    merged: List[Dict] = []
-    for msg in filtered:
-        if (
-            merged
-            and isinstance(msg, dict)
-            and msg.get("role") == "user"
-            and isinstance(merged[-1], dict)
-            and merged[-1].get("role") == "user"
-        ):
-            prev = merged[-1]
-            prev_content = prev.get("content", "")
-            new_content = msg.get("content", "")
-            # Only merge plain-text content; leave multimodal (list)
-            # content alone — collapsing image/audio blocks risks
-            # mangling the attachment structure.
-            if isinstance(prev_content, str) and isinstance(new_content, str):
-                prev["content"] = (
-                    (prev_content + "\n\n" + new_content)
-                    if prev_content and new_content
-                    else (prev_content or new_content)
-                )
-                # Merged content invalidates the api_content sidecar (exact
-                # bytes previously sent for the pre-merge message) — drop it
-                # so replay can't substitute stale bytes.
-                drop_stale_api_content(prev)
-                repairs += 1
-                continue
-        merged.append(msg)
-
     if repairs > 0:
         # Rewrite in place so downstream paths (persistence, return
-        # value, session DB flush) see the repaired sequence.
-        messages[:] = merged
+        # value, session DB flush) see only structural repairs. Adjacent
+        # user turns are canonical transcript data and are merged later on
+        # the provider-only API copy.
+        messages[:] = filtered
 
     return repairs
 
@@ -685,11 +655,12 @@ def repair_message_sequence_with_cursor(agent, messages: List[Dict]) -> int:
     """Run :func:`repair_message_sequence` and keep the SessionDB flush
     cursor consistent with the compacted list (#44837).
 
-    ``repair_message_sequence`` merges/drops messages in place, shrinking
-    the list. ``_last_flushed_db_idx`` (the DB-write cursor) indexes into
-    that list, so after compaction it can point past the new end — the
-    turn-end flush would then skip the assistant/tool chain entirely — or
-    past unflushed messages shifted to lower indexes.
+    ``repair_message_sequence`` may merge/drop structural messages in place,
+    shrinking the list. ``_last_flushed_db_idx`` (the DB-write cursor) indexes
+    into that list, so after compaction it can point past the new end — the
+    turn-end flush would then skip the assistant/tool chain entirely — or past
+    unflushed messages shifted to lower indexes. It never coalesces canonical
+    user rows.
 
     Repair preserves object identity for surviving messages, so counting
     the survivors from the previously-flushed prefix gives the exact new
@@ -1238,56 +1209,13 @@ def drop_thinking_only_and_merge_users(
         )
     ]
     dropped = len(messages) - len(kept)
-    if dropped == 0:
-        return messages
 
-    # Pass 2: merge any newly-adjacent user messages.
-    merged: List[Dict[str, Any]] = []
-    merges = 0
-    for m in kept:
-        prev = merged[-1] if merged else None
-        if (
-            prev is not None
-            and prev.get("role") == "user"
-            and m.get("role") == "user"
-        ):
-            prev_content = prev.get("content", "")
-            cur_content = m.get("content", "")
-            # Work on a copy of ``prev`` so the caller's input dicts are
-            # never mutated. ``_sanitize_api_messages`` upstream already
-            # hands us per-call copies, but staying pure here means we
-            # can be called safely from anywhere (tests, other loops).
-            prev_copy = dict(prev)
-            # Only string-content merge is meaningful for role-alternation
-            # purposes. If either side is a list (multimodal), append as a
-            # separate block rather than collapsing.
-            if isinstance(prev_content, str) and isinstance(cur_content, str):
-                sep = "\n\n" if prev_content and cur_content else ""
-                prev_copy["content"] = prev_content + sep + cur_content
-            elif isinstance(prev_content, list) and isinstance(cur_content, list):
-                prev_copy["content"] = list(prev_content) + list(cur_content)
-            elif isinstance(prev_content, list) and isinstance(cur_content, str):
-                if cur_content:
-                    prev_copy["content"] = list(prev_content) + [
-                        {"type": "text", "text": cur_content}
-                    ]
-                else:
-                    prev_copy["content"] = list(prev_content)
-            elif isinstance(prev_content, str) and isinstance(cur_content, list):
-                new_blocks: List[Dict[str, Any]] = []
-                if prev_content:
-                    new_blocks.append({"type": "text", "text": prev_content})
-                new_blocks.extend(cur_content)
-                prev_copy["content"] = new_blocks
-            else:
-                # Unknown content shape — fall back to appending separately
-                # (violates alternation, but safer than raising in a hot path).
-                merged.append(m)
-                continue
-            merged[-1] = prev_copy
-            merges += 1
-        else:
-            merged.append(m)
+    # Pass 2: coalesce adjacent users only in this disposable provider view.
+    merged = merge_adjacent_user_messages_for_provider(kept)
+    merges = len(kept) - len(merged)
+
+    if dropped == 0 and merges == 0:
+        return messages
 
     _ra().logger.debug(
         "Pre-call sanitizer: dropped %d thinking-only assistant turn(s), "

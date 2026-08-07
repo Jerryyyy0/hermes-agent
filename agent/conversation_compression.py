@@ -40,6 +40,11 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from agent.context_engine import sanitize_memory_context
+from agent.message_semantics import (
+    is_context_anchor,
+    is_internal_scaffold,
+    make_context_anchor,
+)
 from agent.model_metadata import estimate_request_tokens_rough
 
 logger = logging.getLogger(__name__)
@@ -604,7 +609,11 @@ def _is_real_user_message(message: Any) -> bool:
     """
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
-    if any(message.get(flag) for flag in _SYNTHETIC_USER_FLAGS):
+    if (
+        any(message.get(flag) for flag in _SYNTHETIC_USER_FLAGS)
+        or is_internal_scaffold(message)
+        or is_context_anchor(message)
+    ):
         return False
     text = _message_text(message).strip()
     if not text:
@@ -643,6 +652,9 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
         target["content"] = merged
     for flag in _SYNTHETIC_USER_FLAGS:
         target.pop(flag, None)
+    target.pop("_hermes_message_class", None)
+    target.pop("_hermes_scaffold_kind", None)
+    target.pop("api_content", None)
 
 
 def _insert_real_user_anchor(messages: list, anchor: dict) -> None:
@@ -699,13 +711,13 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
                 _fresh_compaction_message_copy(message),
             )
             return
-    compressed.append({
-        "role": "user",
-        "content": (
+    compressed.append(make_context_anchor(
+        "compression_no_user_anchor",
+        (
             "Continue from the compressed conversation context above. "
             "This marker exists because no human user turn was available."
         ),
-    })
+    ))
 
 
 def compress_context(
@@ -1176,11 +1188,10 @@ def compress_context(
 
         todo_snapshot = agent._todo_store.format_for_injection()
         if todo_snapshot:
-            compressed.append({
-                "role": "user",
-                "content": todo_snapshot,
-                "_todo_snapshot_synthetic": True,
-            })
+            todo_anchor = make_context_anchor("todo_snapshot", todo_snapshot)
+            # Older WebUI builds only understand this alias.
+            todo_anchor["_todo_snapshot_synthetic"] = True
+            compressed.append(todo_anchor)
         _ensure_compressed_has_user_turn(messages, compressed)
 
         cached_system_prompt = agent._cached_system_prompt

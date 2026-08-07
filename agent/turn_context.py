@@ -294,6 +294,7 @@ def build_turn_context(
     persist_user_message: Optional[Any],
     persist_user_timestamp: Optional[float] = None,
     *,
+    user_message_metadata: Optional[Mapping[str, str]] = None,
     restore_or_build_system_prompt,
     install_safe_stdio,
     sanitize_surrogates,
@@ -469,6 +470,29 @@ def build_turn_context(
         user_msg = {"role": "user", "content": user_message}
         if isinstance(pending_cli_message, dict):
             agent._pending_cli_user_message = None
+
+    # Hosts may mark a server-initiated user input as model-only context. Keep
+    # this allow-list narrow: arbitrary host metadata must never become part of
+    # the provider-bound transcript or persistence schema by accident.
+    if isinstance(user_message_metadata, Mapping):
+        from agent.message_semantics import (
+            CONTEXT_ANCHOR_CLASS,
+            INTERNAL_SCAFFOLD_CLASS,
+            MESSAGE_CLASS_FIELD,
+            MESSAGE_KIND_FIELD,
+            log_message_semantics,
+        )
+
+        message_class = user_message_metadata.get(MESSAGE_CLASS_FIELD)
+        message_kind = user_message_metadata.get(MESSAGE_KIND_FIELD)
+        if (
+            message_class in {INTERNAL_SCAFFOLD_CLASS, CONTEXT_ANCHOR_CLASS}
+            and isinstance(message_kind, str)
+            and message_kind.strip()
+        ):
+            user_msg[MESSAGE_CLASS_FIELD] = message_class
+            user_msg[MESSAGE_KIND_FIELD] = message_kind.strip()
+            log_message_semantics("created", user_msg, session_id=agent.session_id)
 
     # Hydrate todo store from conversation history.
     if conversation_history and not agent._todo_store.has_items():

@@ -168,6 +168,29 @@ class TestDropThinkingOnlyAndMergeUsers:
         # Should return the original list untouched (identity) when no changes.
         assert out is msgs
 
+    def test_merges_adjacent_real_users_only_in_provider_copy(self):
+        weather_request = {
+            "role": "user",
+            "content": "帮我设置定时任务，每三分钟获取今日杭州天气，并生成一个 Markdown 文件。",
+            "_turn_key": "turn:3",
+        }
+        presentation_request = {
+            "role": "user",
+            "content": "[Workspace::v1: /tmp/workspace]\n请根据大纲制作 PPT 讲稿和 HTML 演示稿。\n[Attached files: 集团简介.docx]",
+            "_turn_key": "turn:4",
+        }
+        canonical_messages = [weather_request, presentation_request]
+
+        provider_messages = AIAgent._drop_thinking_only_and_merge_users(
+            canonical_messages
+        )
+
+        assert [message["role"] for message in provider_messages] == ["user"]
+        assert provider_messages[0]["content"] == (
+            weather_request["content"] + "\n\n" + presentation_request["content"]
+        )
+        assert canonical_messages == [weather_request, presentation_request]
+
     def test_drops_thinking_only_between_user_messages_and_merges(self):
         msgs = [
             {"role": "user", "content": "help me with X"},
@@ -253,6 +276,31 @@ class TestDropThinkingOnlyAndMergeUsers:
             {"type": "text", "text": "first"},
             {"type": "text", "text": "second"},
         ]
+
+    def test_merge_preserves_cache_control_blocks_in_provider_copy(self):
+        first = {
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "first",
+                "cache_control": {"type": "ephemeral"},
+            }],
+        }
+        second = {
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "second",
+                "cache_control": {"type": "ephemeral"},
+            }],
+        }
+
+        out = AIAgent._drop_thinking_only_and_merge_users([first, second])
+
+        assert len(out) == 1
+        assert out[0]["content"] == first["content"] + second["content"]
+        assert first["content"][0]["text"] == "first"
+        assert second["content"][0]["text"] == "second"
 
     def test_merge_mixed_string_and_list_content(self):
         msgs = [

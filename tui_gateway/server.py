@@ -2861,7 +2861,8 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
     # this marker after prior conversation turns, and strict OpenAI-compatible
     # providers (vLLM, Qwen) reject system messages that are not at the
     # beginning of the API message list (#48338).
-    entry = {"role": "user", "content": marker}
+    from agent.message_semantics import make_context_anchor
+    entry = make_context_anchor("model_switch", marker)
 
     lock = session.get("history_lock")
     if lock is not None:
@@ -2876,14 +2877,24 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         agent = session.get("agent")
         db = getattr(agent, "_session_db", None) if agent is not None else None
         if db is not None:
-            db.append_message(session_id=session_key, role="user", content=marker)
+            db.append_message(
+                session_id=session_key,
+                role="user",
+                content=entry["content"],
+                hermes_message_class=entry["_hermes_message_class"],
+                hermes_scaffold_kind=entry["_hermes_scaffold_kind"],
+            )
             return
 
         _ensure_session_db_row(session)
         with _session_db(session) as scoped_db:
             if scoped_db is not None:
                 scoped_db.append_message(
-                    session_id=session_key, role="user", content=marker
+                    session_id=session_key,
+                    role="user",
+                    content=entry["content"],
+                    hermes_message_class=entry["_hermes_message_class"],
+                    hermes_scaffold_kind=entry["_hermes_scaffold_kind"],
                 )
     except Exception:
         logger.debug("failed to persist model switch marker", exc_info=True)
@@ -4664,8 +4675,9 @@ def _apply_personality_to_session(
                 "[System: The user has cleared the personality overlay. "
                 "From this point forward, respond in your normal default style.]"
             )
+        from agent.message_semantics import make_context_anchor
         with session["history_lock"]:
-            session["history"].append({"role": "user", "content": marker})
+            session["history"].append(make_context_anchor("personality_pivot", marker))
             session["history_version"] = int(session.get("history_version", 0)) + 1
         info = _session_info(agent)
         _emit("session.info", sid, info)
@@ -6349,10 +6361,8 @@ def _(rid, params: dict) -> dict:
             db.reopen_session(target)
             # The child's OWN conversation only — include_ancestors would prepend
             # the parent's transcript onto the subagent's branch.
-            # repair_alternation: this resume feeds LIVE REPLAY (the loaded
-            # history becomes the resumed session record's working conversation),
-            # so heal a durable ``user;user`` violation once here instead of
-            # re-firing the pre-request repair on every subsequent turn.
+            # This history feeds live replay. Repair structural assistant/tool
+            # corruption while preserving consecutive real user turns.
             history = db.get_messages_as_conversation(target, repair_alternation=True)
         except Exception as e:
             if lease is not None:
@@ -13862,10 +13872,8 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 5008, f"undo: {e}")
         # Reload the active-only transcript into the in-memory session
         # history so subsequent turns see the truncated view.
-        # repair_alternation: this reload feeds LIVE REPLAY — session["history"]
-        # is the working conversation for subsequent turns, and a rewind that
-        # lands on a durable user;user pair would otherwise re-fire the
-        # pre-request repair on every request from here on.
+        # This reload feeds live replay. Repair structural assistant/tool
+        # corruption while preserving consecutive real user turns.
         try:
             active = db.get_messages_as_conversation(session_key, repair_alternation=True)
         except Exception:

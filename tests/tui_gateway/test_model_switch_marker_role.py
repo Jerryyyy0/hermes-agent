@@ -102,4 +102,6 @@ class TestAppendModelSwitchMarkerRole:
             session_id="sess-1",
             role="user",
             content=marker["content"],
+            hermes_message_class="context_anchor",
+            hermes_scaffold_kind="model_switch",
         )

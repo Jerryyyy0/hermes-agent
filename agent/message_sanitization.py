@@ -28,6 +28,64 @@ logger = logging.getLogger(__name__)
 _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 
 
+def merge_adjacent_user_messages_for_provider(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Coalesce adjacent user turns in a disposable provider message list.
+
+    Canonical conversation history may contain consecutive real user turns.
+    Some providers require strict role alternation, so API-bound copies need a
+    single user message at that boundary. The input list and its message dicts
+    are never mutated; callers must not use the result as transcript state.
+    """
+    if not messages:
+        return messages
+
+    merged: list[dict[str, Any]] = []
+    merge_count = 0
+    for message in messages:
+        previous = merged[-1] if merged else None
+        if not (
+            isinstance(previous, dict)
+            and previous.get("role") == "user"
+            and isinstance(message, dict)
+            and message.get("role") == "user"
+        ):
+            merged.append(message)
+            continue
+
+        previous_content = previous.get("content", "")
+        current_content = message.get("content", "")
+        previous_copy = dict(previous)
+        if isinstance(previous_content, str) and isinstance(current_content, str):
+            separator = "\n\n" if previous_content and current_content else ""
+            previous_copy["content"] = (
+                previous_content + separator + current_content
+            )
+        elif isinstance(previous_content, list) and isinstance(current_content, list):
+            previous_copy["content"] = list(previous_content) + list(current_content)
+        elif isinstance(previous_content, list) and isinstance(current_content, str):
+            previous_copy["content"] = list(previous_content)
+            if current_content:
+                previous_copy["content"].append(
+                    {"type": "text", "text": current_content}
+                )
+        elif isinstance(previous_content, str) and isinstance(current_content, list):
+            blocks: list[dict[str, Any]] = []
+            if previous_content:
+                blocks.append({"type": "text", "text": previous_content})
+            blocks.extend(current_content)
+            previous_copy["content"] = blocks
+        else:
+            merged.append(message)
+            continue
+
+        merged[-1] = previous_copy
+        merge_count += 1
+
+    return merged if merge_count else messages
+
+
 def _sanitize_surrogates(text: str) -> str:
     """Replace lone surrogate code points with U+FFFD (replacement character).
 
@@ -463,6 +521,7 @@ def _sanitize_structure_non_ascii(payload: Any) -> bool:
 
 __all__ = [
     "_SURROGATE_RE",
+    "merge_adjacent_user_messages_for_provider",
     "close_interrupted_tool_sequence",
     "_sanitize_surrogates",
     "_sanitize_structure_surrogates",
