@@ -147,8 +147,8 @@ def test_later_verified_response_supersedes_pending_report(agent, monkeypatch):
     agent._handle_max_iterations.assert_not_called()
 
 
-def test_multiple_verification_retries_do_not_publish_candidates(agent, monkeypatch):
-    """Verification candidates are internal until a later final answer exists."""
+def test_multiple_verification_retries_publish_each_candidate_once(agent, monkeypatch):
+    """Multiple verification retries publish each candidate once, in order."""
     agent.max_iterations = 3
     agent.iteration_budget.max_total = 3
     answers = iter([
@@ -175,9 +175,7 @@ def test_multiple_verification_retries_do_not_publish_candidates(agent, monkeypa
     ):
         result = agent.run_conversation("edit changed.py")
 
-    # The candidates remain in the model loop, but must not become ordinary
-    # interim/SSE assistant output. Only the unmarked final reply is visible.
-    assert emitted == []
+    assert emitted == ["candidate one", "candidate two"]
     # The final response is the last candidate.
     assert result["final_response"] == "candidate three"
     assert result["turn_exit_reason"] == "text_response(finish_reason=stop)"
@@ -212,8 +210,8 @@ def test_verification_false_finalizes_candidate_once(agent, monkeypatch):
     agent._handle_max_iterations.assert_not_called()
 
 
-def test_verify_on_stop_does_not_emit_internal_candidate_to_ui(agent, monkeypatch):
-    """The verify-on-stop candidate is not a visible assistant response."""
+def test_verify_on_stop_emits_interim_response_to_ui(agent, monkeypatch):
+    """The real candidate is exposed through the existing interim callback."""
     agent._interruptible_api_call = lambda _kwargs: _response("composed report")
     agent._handle_max_iterations = MagicMock(return_value="replacement summary")
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
@@ -231,10 +229,13 @@ def test_verify_on_stop_does_not_emit_internal_candidate_to_ui(agent, monkeypatc
     ):
         result = agent.run_conversation("edit changed.py")
 
-    assert callback_calls == []
+    assert callback_calls == [
+        {"text": "composed report", "already_streamed": False}
+    ]
 
     # The candidate persists as the final response.
     assert result["final_response"] == "composed report"
+    assert not result["messages"][1].get("_hermes_message_class")
 
 
 def test_streamed_interim_then_different_summary_not_marked_previewed(agent, monkeypatch):
@@ -304,9 +305,9 @@ def test_streamed_verification_candidate_reused_marked_previewed(agent, monkeypa
     ):
         result = agent.run_conversation("edit changed.py")
 
-    # The candidate is an internal scaffold, so the completed-message callback
-    # never creates an ordinary assistant/SSE event for it.
-    assert callback_calls == []
+    assert callback_calls == [
+        {"text": "composed report", "already_streamed": True}
+    ]
     # The candidate is reused as the final response.
     assert result["final_response"] == "composed report"
     # CRITICAL: response_previewed must be True — the reused candidate was

@@ -378,12 +378,8 @@ class TestFindTailCutByTokensAnchorsAssistant:
 
 class TestCompactionRollupReproduction:
     """End-to-end through ``compress()``: the visible reply text must
-    survive in the compressed transcript — either as its own
-    standalone assistant message OR concatenated onto the merged
-    summary-handoff tail message (the compressor's double-collision
-    fallback path; the WebUI re-splits these on the END marker so the
-    reply renders as a separate bubble — see ``splitCompactionContent``
-    in ``web/src/pages/SessionsPage.tsx``)."""
+    survive in the compressed transcript as its own durable row; the
+    compaction summary is a separate context anchor."""
 
     def test_compress_keeps_visible_reply_text(self, compressor):
         from agent.context_compressor import (
@@ -394,7 +390,7 @@ class TestCompactionRollupReproduction:
         c.tail_token_budget = 10
         # ``_generate_summary`` normally wraps the LLM body in
         # ``SUMMARY_PREFIX`` via ``_with_summary_prefix``; mimic that so
-        # the merge-into-tail branch can identify the boundary.
+        # the result matches a real compaction handoff.
         _mocked = f"{SUMMARY_PREFIX}\nrolled-up middle summary"
         messages = (
             [{"role": "system", "content": "sys"},
@@ -424,16 +420,12 @@ class TestCompactionRollupReproduction:
             return_value=_mocked,
         ):
             result = c.compress(messages, current_tokens=90_000)
-        # 1. A summary message exists (compression actually ran). Detect via
-        # the canonical metadata key rather than a content prefix: merge-into-
-        # tail summaries wrap prior content before the summary, so the prefix
-        # is no longer at the start of the message content (#56372).
+        # 1. A standalone summary message exists (compression actually ran).
         assert any(
             m.get(COMPRESSED_SUMMARY_METADATA_KEY)
             for m in result
         ), "compress() did not insert a summary message"
-        # 2. The visible reply text must survive somewhere — either
-        # as its own message OR concatenated into the merged tail.
+        # 2. The visible reply text must survive as an independent row.
         joined = "\n".join(
             m.get("content") for m in result
             if isinstance(m.get("content"), str)
@@ -448,11 +440,7 @@ class TestCompactionRollupReproduction:
     def test_standalone_summary_case_keeps_reply_as_own_message(
         self, compressor
     ):
-        """When the head and tail roles allow a standalone summary
-        message (no double-collision), the visible reply must remain
-        as its OWN assistant message — not merged with anything.
-        This is the common case; the merge-into-tail path is the
-        edge case for double-collision."""
+        """The visible reply remains its own assistant message."""
         from agent.context_compressor import (
             SUMMARY_PREFIX,
             COMPRESSED_SUMMARY_METADATA_KEY,

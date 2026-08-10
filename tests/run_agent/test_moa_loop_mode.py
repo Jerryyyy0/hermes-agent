@@ -449,6 +449,37 @@ def test_reference_messages_merge_adjacent_users_in_provider_view():
     ]
 
 
+def test_reference_messages_coalesce_compaction_anchor_only_in_rendered_view():
+    """MoA references must not bypass the provider-only anchor exception."""
+    from agent.moa_loop import _reference_messages
+
+    canonical = [
+        {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION — REFERENCE ONLY]\nsummary",
+            "_hermes_message_class": "context_anchor",
+            "_hermes_scaffold_kind": "compaction_summary",
+        },
+        {
+            "role": "user",
+            "content": "continue with the real request",
+            "_turn_key": "turn:real",
+        },
+    ]
+
+    view = _reference_messages(canonical)
+
+    assert view == [{
+        "role": "user",
+        "content": (
+            "[CONTEXT COMPACTION — REFERENCE ONLY]\nsummary\n\n"
+            "continue with the real request"
+        ),
+    }]
+    assert canonical[0]["_hermes_message_class"] == "context_anchor"
+    assert canonical[1]["_turn_key"] == "turn:real"
+
+
 def test_run_reference_prepends_advisory_system_prompt(monkeypatch):
     """Each reference call gets the advisory-role system prompt first.
 

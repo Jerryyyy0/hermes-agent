@@ -1837,6 +1837,12 @@ def test_run_conversation_codex_continues_after_incomplete_interim_message(monke
 
     assert result["completed"] is True
     assert result["final_response"] == "Architecture summary complete."
+    ack_messages = [
+        msg for msg in result["messages"]
+        if msg.get("role") == "assistant" and msg.get("finish_reason") == "incomplete"
+    ]
+    assert ack_messages
+    assert all(msg.get("_hermes_message_class") != "internal_scaffold" for msg in ack_messages)
     assert any(
         msg.get("role") == "assistant"
         and msg.get("finish_reason") == "incomplete"
@@ -1844,6 +1850,26 @@ def test_run_conversation_codex_continues_after_incomplete_interim_message(monke
         for msg in result["messages"]
     )
     assert any(msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1" for msg in result["messages"])
+
+
+def test_codex_plain_reasoning_continuation_is_a_durable_context_anchor(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    responses = [
+        _codex_reasoning_only_response(encrypted_content=None),
+        _codex_message_response("Final answer after reasoning."),
+    ]
+    monkeypatch.setattr(agent, "_interruptible_api_call", lambda api_kwargs: responses.pop(0))
+
+    result = agent.run_conversation("analyze repo")
+
+    assert result["completed"] is True
+    nudge = next(
+        message
+        for message in result["messages"]
+        if message.get("_hermes_scaffold_kind") == "codex_incomplete_nudge"
+    )
+    assert nudge["role"] == "user"
+    assert nudge["_hermes_message_class"] == "context_anchor"
 
 
 def test_run_conversation_codex_continues_after_max_output_incomplete(monkeypatch):
@@ -2797,6 +2823,8 @@ def test_run_conversation_codex_continues_after_ack_stop_message(monkeypatch):
     assert any(
         msg.get("role") == "user"
         and "Continue now. Execute the required tool calls" in (msg.get("content") or "")
+        and msg.get("_hermes_message_class") == "context_anchor"
+        and msg.get("_hermes_scaffold_kind") == "intent_ack_continuation"
         for msg in result["messages"]
     )
     assert any(msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1" for msg in result["messages"])

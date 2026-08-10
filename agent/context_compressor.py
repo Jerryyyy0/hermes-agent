@@ -8,7 +8,7 @@ Improvements over v2:
   - Structured summary template with Resolved/Pending question tracking
   - Filter-safe summarizer preamble that treats prior turns as source material
   - Historical (reference-only) section headings replace "Next Steps"/"Remaining Work" to avoid reading as active instructions
-  - Clear separator when summary merges into tail message
+  - Clear separator when reading historical summaries merged into a tail message
   - Iterative summary updates (preserves info across multiple compactions)
   - Token-budget tail protection instead of fixed message count
   - Tool output pruning before LLM summarization (cheap pre-pass)
@@ -32,8 +32,8 @@ from agent.model_metadata import (
     get_model_context_length,
     estimate_messages_tokens_rough,
 )
+from agent.message_semantics import mark_context_anchor
 from agent.redact import redact_sensitive_text
-from agent.turn_context import drop_stale_api_content
 
 logger = logging.getLogger(__name__)
 
@@ -171,8 +171,8 @@ def _strip_persistence_markers(messages: List[Dict[str, Any]]) -> None:
             msg.pop(_DB_PERSISTED_MARKER, None)
 
 
-# Appended to every standalone summary message (and to the merged-into-tail
-# prefix) so the model has an unambiguous "summary ends here" boundary.
+# Appended to every new standalone summary message. Historical merged-into-tail
+# rows may also contain it, so the legacy readers below continue to recognize it.
 # Without it, weak models read the verbatim "## Active Task" quote as fresh
 # user input (#11475, #14521) or regurgitate an assistant-role summary as
 # their own output (#33256).
@@ -181,12 +181,9 @@ _SUMMARY_END_MARKER = (
     "respond to the message below, not the summary above ---"
 )
 
-# When the summary must be merged into the first tail message (the alternation
-# corner case where a standalone summary role would collide with both head and
-# tail), the tail message's own prior content is preserved BEFORE the summary,
-# wrapped in these delimiters so the model doesn't read it as a fresh message.
-# The summary prefix therefore lands AFTER _MERGED_SUMMARY_DELIMITER rather than
-# at the start of the message, so _is_context_summary_content must look past it.
+# Historical releases merged a summary into the first tail message on an
+# alternation collision. Keep the delimiters for replay/re-compaction of those
+# rows; new summaries are emitted as independent context anchors.
 _MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
 _MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
 
@@ -3573,7 +3570,6 @@ This compaction should PRIORITISE preserving all information related to the focu
                 reason=self._last_summary_error,
             )
 
-        _merge_summary_into_tail = False
         last_head_role = messages[compress_start - 1].get("role", "user") if compress_start > 0 else "user"
         first_tail_role = messages[compress_end].get("role", "user") if compress_end < n_messages else "user"
         # When the only protected head message is the system prompt, the
@@ -3618,17 +3614,17 @@ This compaction should PRIORITISE preserving all information related to the focu
         else:
             summary_role = "assistant"
         # If the chosen role collides with the tail AND flipping wouldn't
-        # collide with the head, flip it.
+        # collide with the head, flip it. If both roles collide, use a
+        # user-role context anchor. Canonical history may retain adjacent
+        # users; the disposable provider copy coalesces them later. Choosing
+        # assistant here would let canonical repair merge the anchor into a
+        # real assistant tail and hide that real transcript row.
         if summary_role == first_tail_role:
             flipped = "assistant" if summary_role == "user" else "user"
             if flipped != last_head_role and not _force_user_leading:
                 summary_role = flipped
             else:
-                # Both roles would create consecutive same-role messages
-                # (e.g. head=assistant, tail=user — neither role works).
-                # Merge the summary into the first tail message instead
-                # of inserting a standalone message that breaks alternation.
-                _merge_summary_into_tail = True
+                summary_role = "user"
 
         # When the summary lands as a standalone role="user" message,
         # weak models read the verbatim "## Active Task" quote of a past
@@ -3637,48 +3633,16 @@ This compaction should PRIORITISE preserving all information related to the focu
         # summary text as their own output (#33256). In both cases, append
         # the explicit end marker so the model has a clear "summary ends
         # here, respond to the message below" signal.
-        if not _merge_summary_into_tail:
-            summary = summary + "\n\n" + _SUMMARY_END_MARKER
-
-        if not _merge_summary_into_tail:
-            compressed.append({
-                "role": summary_role,
-                "content": summary,
-                COMPRESSED_SUMMARY_METADATA_KEY: True,
-            })
+        summary = summary + "\n\n" + _SUMMARY_END_MARKER
+        summary_message = mark_context_anchor(
+            {"role": summary_role, "content": summary},
+            "compaction_summary",
+        )
+        summary_message[COMPRESSED_SUMMARY_METADATA_KEY] = True
+        compressed.append(summary_message)
 
         for i in range(compress_end, n_messages):
             msg = _fresh_compaction_message_copy(messages[i])
-            if _merge_summary_into_tail and i == compress_end:
-                # Merge the summary into the first tail message, but place
-                # the END MARKER at the very end so the model sees an
-                # unambiguous boundary. Old tail content is preserved as
-                # reference material BEFORE the summary, clearly delimited
-                # so it is not mistaken for a new message to respond to.
-                # Uses _append_text_to_content to safely handle both
-                # string and multimodal-list content types.
-                # Fixes ghost-message leakage across compaction boundaries
-                # where old head messages survived verbatim and appeared
-                # before the summary.
-                old_content = msg.get("content", "")
-                suffix = (
-                    "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n"
-                    + summary + "\n\n"
-                    + _SUMMARY_END_MARKER
-                )
-                msg["content"] = _append_text_to_content(
-                    _append_text_to_content(old_content, suffix, prepend=False),
-                    _MERGED_PRIOR_CONTEXT_HEADER + "\n",
-                    prepend=True,
-                )
-                # Mark the merged message so frontends can identify it as
-                # containing a compression summary prefix.
-                msg[COMPRESSED_SUMMARY_METADATA_KEY] = True
-                # Content rewritten → the api_content sidecar (exact bytes
-                # previously sent) is stale; drop it so replay can't resend
-                # the pre-merge bytes without the summary.
-                drop_stale_api_content(msg)
-                _merge_summary_into_tail = False
             compressed.append(msg)
 
         self.compression_count += 1
