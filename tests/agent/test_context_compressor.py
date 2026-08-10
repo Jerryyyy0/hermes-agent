@@ -2253,8 +2253,8 @@ class TestCompressWithClient:
         assert len(summary_msg) == 1
         assert summary_msg[0]["role"] == "user"
 
-    def test_summary_role_avoids_consecutive_user_when_head_ends_with_user(self):
-        """When last head message is 'user', summary must be 'assistant' to avoid two consecutive user messages."""
+    def test_double_collision_uses_user_anchor_when_head_ends_with_user(self):
+        """A double collision keeps the summary separate from the assistant tail."""
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
@@ -2264,7 +2264,9 @@ class TestCompressWithClient:
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
             c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
 
-        # Last head message (index 2) is "user" → summary should be "assistant"
+        # Last head is user and the tail starts with assistant. Choosing an
+        # assistant summary would let canonical repair merge it into the real
+        # assistant tail, so the independent anchor deliberately stays user.
         # NOTE: protect_first_n=2 preserves 2 non-system messages in addition to
         # the system prompt (always implicitly protected), yielding head [system,
         # user, user] with last head = user.
@@ -2284,7 +2286,10 @@ class TestCompressWithClient:
             m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
         ]
         assert len(summary_msg) == 1
-        assert summary_msg[0]["role"] == "assistant"
+        assert summary_msg[0]["role"] == "user"
+        assert summary_msg[0]["_hermes_message_class"] == "context_anchor"
+        assert summary_msg[0]["_hermes_scaffold_kind"] == "compaction_summary"
+        assert next(m for m in result if m.get("content") == "msg 5") == msgs[5]
 
     def test_summary_role_flips_to_avoid_tail_collision(self):
         """When summary role collides with the first tail message but flipping
@@ -2320,10 +2325,9 @@ class TestCompressWithClient:
             if r1 in {"user", "assistant"} and r2 in {"user", "assistant"}:
                 assert r1 != r2, f"consecutive {r1} at indices {i-1},{i}"
 
-    def test_double_collision_merges_summary_into_tail(self):
+    def test_double_collision_keeps_summary_separate_from_user_tail(self):
         """When neither role avoids collision with both neighbors, the summary
-        should be merged into the first tail message rather than creating a
-        standalone message that breaks role alternation.
+        remains an independent user-role context anchor.
 
         Common scenario: head ends with 'assistant', tail starts with 'user'.
         summary='user' collides with tail, summary='assistant' collides with head.
@@ -2337,7 +2341,8 @@ class TestCompressWithClient:
 
         # Head: [system, user, assistant]  →  last head = assistant
         # Tail: [user, assistant, user]    →  first tail = user
-        # summary_role="user" collides with tail, "assistant" collides with head → merge
+        # summary_role="user" collides with tail, "assistant" collides with
+        # head → preserve a user anchor and let the provider copy coalesce.
         # NOTE: protect_first_n=2 preserves 2 non-system messages in addition to
         # the system prompt (always implicitly protected).
         msgs = [
@@ -2354,20 +2359,17 @@ class TestCompressWithClient:
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        # Verify no consecutive user or assistant messages
-        for i in range(1, len(result)):
-            r1 = result[i - 1].get("role")
-            r2 = result[i].get("role")
-            if r1 in {"user", "assistant"} and r2 in {"user", "assistant"}:
-                assert r1 != r2, f"consecutive {r1} at indices {i-1},{i}"
+        summary_msg = next(
+            m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
+        )
+        first_tail = next(m for m in result if m.get("content") == "msg 6")
+        assert summary_msg["role"] == "user"
+        assert summary_msg["_hermes_scaffold_kind"] == "compaction_summary"
+        assert "summary text" in summary_msg["content"]
+        assert first_tail == msgs[6]
 
-        # The summary text should be merged into the first tail message
-        first_tail = [m for m in result if "msg 6" in (m.get("content") or "")]
-        assert len(first_tail) == 1
-        assert "summary text" in first_tail[0]["content"]
-
-    def test_double_collision_merges_summary_into_list_tail_content(self):
-        """Structured tail content should accept a merged summary without TypeError."""
+    def test_double_collision_preserves_list_tail_content(self):
+        """A structured tail remains byte-for-byte independent of the summary."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "summary text"
@@ -2390,36 +2392,19 @@ class TestCompressWithClient:
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        merged_tail = next(
+        preserved_tail = next(
             m for m in result
             if m.get("role") == "user" and isinstance(m.get("content"), list)
         )
-        assert isinstance(merged_tail["content"], list)
-        # With the fixed merge format, summary text is in the last text block
-        # (after PRIOR CONTEXT and END OF PRIOR CONTEXT delimiters),
-        # not necessarily in block [0].
-        assert any(
-            "summary text" in (block.get("text") or "")
-            for block in merged_tail["content"]
-            if isinstance(block, dict)
+        summary_msg = next(
+            m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
         )
-        assert any(
-            isinstance(block, dict) and block.get("text") == "msg 6"
-            for block in merged_tail["content"]
-        )
+        assert preserved_tail == msgs[6]
+        assert "summary text" in summary_msg["content"]
+        assert "summary text" not in str(preserved_tail["content"])
 
-    def test_merge_into_tail_end_marker_is_last(self):
-        """Regression for #56372: in a merge-into-tail summary, the END MARKER
-        must come AFTER the preserved prior tail content, not before it.
-
-        The old format was SUMMARY + END_MARKER + OLD_CONTENT, so the preserved
-        tail content landed after the marker and the model could read it as a
-        fresh message. The fix wraps old content in [PRIOR CONTEXT] delimiters
-        and always places the END MARKER last.
-
-        Mirrors test_double_collision_merges_summary_into_list_tail_content so
-        the merged tail message genuinely carries preserved content ("msg 6").
-        """
+    def test_independent_summary_end_marker_does_not_rewrite_tail(self):
+        """The handoff marker terminates only the independent summary row."""
         from agent.context_compressor import _SUMMARY_END_MARKER
 
         mock_response = MagicMock()
@@ -2444,24 +2429,17 @@ class TestCompressWithClient:
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        merged = next(m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY))
-        content = merged["content"]
-        text = (
-            content if isinstance(content, str)
-            else " ".join(
-                b.get("text", "") for b in content if isinstance(b, dict)
-            )
+        summary_msg = next(
+            m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
         )
+        preserved_tail = next(
+            m for m in result if isinstance(m.get("content"), list)
+        )
+        text = summary_msg["content"]
         end = _SUMMARY_END_MARKER.strip()
-        # All three fragments present.
-        assert "PRESERVED_TAIL_CONTENT" in text
         assert "SUMMARY_BODY" in text
-        assert end in text
-        # Ordering invariant: prior content BEFORE summary BEFORE end marker,
-        # and the end marker is the very last fragment.
-        assert text.index("PRESERVED_TAIL_CONTENT") < text.index("SUMMARY_BODY")
-        assert text.index("SUMMARY_BODY") < text.index(end)
         assert text.rstrip().endswith(end)
+        assert preserved_tail == msgs[6]
 
     def test_merged_tail_summary_still_detected_and_stripped(self):
         """Regression for #56372 salvage: the merge-into-tail reorder moves the
@@ -2499,9 +2477,10 @@ class TestCompressWithClient:
         assert ContextCompressor._is_context_summary_content(standalone) is True
         assert ContextCompressor._strip_summary_prefix(standalone) == "STANDALONE_BODY"
 
-    def test_double_collision_user_head_assistant_tail(self):
+    def test_double_collision_user_head_preserves_assistant_tail(self):
         """Reverse double collision: head ends with 'user', tail starts with 'assistant'.
-        summary='assistant' collides with tail, 'user' collides with head → merge."""
+        The summary uses a user anchor so canonical assistant repair cannot
+        absorb the real tail response."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "summary text"
@@ -2511,7 +2490,8 @@ class TestCompressWithClient:
 
         # Head: [system, user]        → last head = user
         # Tail: [assistant, user, assistant] → first tail = assistant
-        # summary_role="assistant" collides with tail, "user" collides with head → merge
+        # summary_role="assistant" collides with tail, "user" collides with
+        # head → keep the independent summary as user.
         # NOTE: protect_first_n=1 preserves 1 non-system message in addition to
         # the system prompt (always implicitly protected).
         # With min_tail=3, tail = last 3 messages (indices 5-7).
@@ -2529,17 +2509,14 @@ class TestCompressWithClient:
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        # Verify no consecutive user or assistant messages
-        for i in range(1, len(result)):
-            r1 = result[i - 1].get("role")
-            r2 = result[i].get("role")
-            if r1 in {"user", "assistant"} and r2 in {"user", "assistant"}:
-                assert r1 != r2, f"consecutive {r1} at indices {i-1},{i}"
-
-        # The summary should be merged into the first tail message (assistant at index 5)
-        first_tail = [m for m in result if "msg 5" in (m.get("content") or "")]
-        assert len(first_tail) == 1
-        assert "summary text" in first_tail[0]["content"]
+        summary_msg = next(
+            m for m in result if m.get(COMPRESSED_SUMMARY_METADATA_KEY)
+        )
+        first_tail = next(m for m in result if m.get("content") == "msg 5")
+        assert summary_msg["role"] == "user"
+        assert summary_msg["_hermes_scaffold_kind"] == "compaction_summary"
+        assert first_tail == msgs[5]
+        assert "_hermes_message_class" not in first_tail
 
     def test_no_collision_scenarios_still_work(self):
         """Verify that the common no-collision cases (head=assistant/tail=assistant,
@@ -3732,10 +3709,9 @@ class TestDoubleCompactionSummaryRole:
             f"compatibility, got role={non_system[0]['role']!r}"
         )
 
-    def test_double_compaction_user_tail_merges_into_tail(self):
+    def test_double_compaction_user_tail_keeps_independent_anchor(self):
         """When the summary is forced to role=user (system-only head) and
-        the first tail message is also user, the summary must merge into
-        the tail rather than flipping back to assistant (#52160).
+        the first tail message is also user, both canonical rows survive.
         """
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
@@ -3748,7 +3724,7 @@ class TestDoubleCompactionSummaryRole:
         c.compression_count = 1  # decay protect_first_n
 
         # tail starts with user → would collide with forced summary_role=user.
-        # The fix should merge into tail instead of flipping to assistant.
+        # The provider-only seam handles the adjacent user boundary.
         msgs = [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "msg 1"},
@@ -3762,19 +3738,12 @@ class TestDoubleCompactionSummaryRole:
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        # No standalone summary message should exist (merged into tail).
-        summary_msgs = [
-            m for m in result
-            if m.get("_compressed_summary") and "msg 5" not in (m.get("content") or "")
-        ]
-        assert len(summary_msgs) == 0, (
-            "summary should be merged into tail, not standalone"
-        )
+        summary_msgs = [m for m in result if m.get("_compressed_summary")]
+        assert len(summary_msgs) == 1
+        assert summary_msgs[0]["_hermes_message_class"] == "context_anchor"
+        assert summary_msgs[0]["_hermes_scaffold_kind"] == "compaction_summary"
         # The first non-system message must be role=user.
         non_system = [m for m in result if m.get("role") != "system"]
         assert non_system[0]["role"] == "user"
-        # The merged tail should contain the summary text.
-        assert any(
-            "summary of earlier turns" in (m.get("content") or "")
-            for m in result
-        )
+        assert "summary of earlier turns" in summary_msgs[0]["content"]
+        assert next(m for m in result if m.get("content") == "msg 5") == msgs[5]

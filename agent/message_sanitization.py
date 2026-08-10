@@ -56,6 +56,10 @@ def merge_adjacent_user_messages_for_provider(
 
         previous_content = previous.get("content", "")
         current_content = message.get("content", "")
+        if previous_content is None:
+            previous_content = ""
+        if current_content is None:
+            current_content = ""
         previous_copy = dict(previous)
         if isinstance(previous_content, str) and isinstance(current_content, str):
             separator = "\n\n" if previous_content and current_content else ""
@@ -77,8 +81,11 @@ def merge_adjacent_user_messages_for_provider(
             blocks.extend(current_content)
             previous_copy["content"] = blocks
         else:
-            merged.append(message)
-            continue
+            raise TypeError(
+                "Unsupported adjacent user content types: "
+                f"{type(previous_content).__name__} + "
+                f"{type(current_content).__name__}"
+            )
 
         merged[-1] = previous_copy
         merge_count += 1

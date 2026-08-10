@@ -521,6 +521,217 @@ def _user_messages(req: dict) -> list:
 
 
 class TestWireInvariant:
+    def test_compress_persist_restore_and_wire_keeps_anchor_and_tail_distinct(
+        self, wire_env
+    ):
+        """Exercise the two seams as one durable restart path."""
+        from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
+
+        make_agent, handler, db, sid = wire_env
+        tail = {
+            "role": "user",
+            "content": "current real request",
+            "api_content": "current real request\n\nprivate injected context",
+            "_turn_key": "turn:current",
+            "source_message_id": "source:current",
+        }
+        original = [
+            {"role": "user", "content": "head request"},
+            {"role": "assistant", "content": "head response"},
+            {"role": "user", "content": "middle request"},
+            {"role": "assistant", "content": "middle response"},
+            tail,
+            {"role": "assistant", "content": "tail response"},
+            {"role": "user", "content": "latest request"},
+        ]
+        db.create_session(sid, source="cli")
+        for message in original:
+            db.append_message(
+                sid,
+                message["role"],
+                message["content"],
+                api_content=message.get("api_content"),
+            )
+
+        with patch(
+            "agent.context_compressor.get_model_context_length",
+            return_value=100_000,
+        ):
+            compressor = ContextCompressor(
+                model="test/model",
+                threshold_percent=0.85,
+                protect_first_n=2,
+                protect_last_n=2,
+                quiet_mode=True,
+            )
+        with (
+            patch.object(compressor, "_find_tail_cut_by_tokens", return_value=4),
+            patch.object(
+                compressor,
+                "_generate_summary",
+                return_value=f"{SUMMARY_PREFIX}\ncompressed history",
+            ),
+        ):
+            compressed = compressor.compress(original, current_tokens=90_000)
+
+        db.archive_and_compact(sid, compressed)
+        restored = db.get_messages_as_conversation(
+            sid, repair_alternation=True
+        )
+        anchor = next(
+            message
+            for message in restored
+            if message.get("_hermes_scaffold_kind") == "compaction_summary"
+        )
+        restored_tail = next(
+            message
+            for message in restored
+            if message.get("content") == tail["content"]
+        )
+        assert restored_tail["content"] == tail["content"]
+        assert restored_tail["api_content"] == tail["api_content"]
+        assert anchor["_hermes_message_class"] == "context_anchor"
+
+        agent = make_agent()
+        agent._use_prompt_caching = False
+        handler.response_queue.append(_text_resp("done"))
+        agent.run_conversation(
+            "give the final result",
+            conversation_history=restored,
+            task_id="compaction-restart-wire",
+        )
+
+        provider_users = _user_messages(_chat_requests(handler)[0])
+        provider_roles = [
+            message["role"]
+            for message in _chat_requests(handler)[0]["messages"]
+            if message.get("role") != "system"
+        ]
+        assert all(
+            previous != current
+            for previous, current in zip(provider_roles, provider_roles[1:])
+        )
+        merged_anchor_tail = next(
+            message["content"]
+            for message in provider_users
+            if anchor["content"] in message["content"]
+        )
+        assert merged_anchor_tail.index(anchor["content"]) < merged_anchor_tail.index(
+            tail["api_content"]
+        )
+        active_rows = db.get_messages(sid)
+        assert any(
+            row["hermes_scaffold_kind"] == "compaction_summary"
+            for row in active_rows
+        )
+        assert any(
+            row["content"] == tail["content"]
+            and row["api_content"] == tail["api_content"]
+            for row in active_rows
+        )
+
+    def test_restored_adjacent_users_merge_only_on_wire_and_remain_distinct_in_db(
+        self, wire_env
+    ):
+        """A restored user/user boundary is provider shaping, never transcript state."""
+        make_agent, handler, db, sid = wire_env
+        first_request = "安排每三分钟获取杭州天气，并生成 Markdown 文件。"
+        second_request = (
+            "[Workspace::v1: /tmp/workspace]\n"
+            "根据大纲制作 PPT 讲稿和 HTML 演示稿。\n"
+            "[Attached files: 集团简介.docx]"
+        )
+        first_wire_content = first_request + "\n\n[context: weather]"
+        second_wire_content = second_request + "\n\n[context: presentation]"
+
+        db.create_session(sid, source="cli")
+        db.append_message(
+            sid, "user", first_request, api_content=first_wire_content
+        )
+        db.append_message(
+            sid, "user", second_request, api_content=second_wire_content
+        )
+        restored = db.get_messages_as_conversation(sid, repair_alternation=True)
+        assert [message["content"] for message in restored] == [
+            first_request,
+            second_request,
+        ]
+
+        agent = make_agent()
+        agent.run_conversation(
+            "请继续处理第二个请求。",
+            conversation_history=restored,
+            task_id="adjacent-users",
+        )
+
+        provider_users = _user_messages(_chat_requests(handler)[0])
+        assert len(provider_users) == 1
+        assert provider_users[0]["content"] == (
+            first_wire_content
+            + "\n\n"
+            + second_wire_content
+            + "\n\n"
+            + "请继续处理第二个请求。\n\nPLUGIN-CTX"
+        )
+
+        persisted_users = [
+            row for row in db.get_messages(sid) if row["role"] == "user"
+        ]
+        assert [(row["content"], row["api_content"]) for row in persisted_users] == [
+            (first_request, first_wire_content),
+            (second_request, second_wire_content),
+            ("请继续处理第二个请求。", "请继续处理第二个请求。\n\nPLUGIN-CTX"),
+        ]
+
+    def test_context_anchor_and_sidecar_merge_preserves_prompt_cache_markers(
+        self, wire_env
+    ):
+        """The local provider seam preserves pre-existing cache decoration."""
+        make_agent, handler, _db, _sid = wire_env
+        summary = {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION — REFERENCE ONLY]\nsummary facts",
+            "_hermes_message_class": "context_anchor",
+            "_hermes_scaffold_kind": "compaction_summary",
+        }
+        real_user = {
+            "role": "user",
+            "content": "continue the deployment check",
+            "api_content": "continue the deployment check\n\nprivate context",
+            "_turn_key": "turn:real",
+        }
+        canonical = [summary, real_user]
+        agent = make_agent()
+        agent._use_prompt_caching = True
+        agent._use_native_cache_layout = False
+        handler.response_queue.append(_text_resp("done"))
+
+        agent.run_conversation(
+            "give the final result",
+            conversation_history=canonical,
+            task_id="compaction-summary-cache",
+        )
+
+        provider_users = _user_messages(_chat_requests(handler)[0])
+        assert len(provider_users) == 1
+        wire_user = provider_users[0]
+        assert "api_content" not in wire_user
+        assert isinstance(wire_user["content"], list)
+        text_parts = [
+            part["text"]
+            for part in wire_user["content"]
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        combined = "\n".join(text_parts)
+        assert combined.index(summary["content"]) < combined.index(real_user["api_content"])
+        assert real_user["api_content"] in combined
+        assert sum(
+            1
+            for part in wire_user["content"]
+            if isinstance(part, dict) and part.get("cache_control")
+        ) == 3
+        assert canonical == [summary, real_user]
+
     def test_injection_sent_stamped_and_stable_within_turn(self, wire_env):
         """The current turn's user message goes out with the injected context,
         the sidecar equals the sent bytes exactly, the field never reaches the

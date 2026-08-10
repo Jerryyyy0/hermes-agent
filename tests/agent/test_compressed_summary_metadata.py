@@ -6,7 +6,7 @@ assistant/user messages without content-prefix heuristics.
 
 Two invariants:
 1. The flag is present on exactly the summary-bearing message after compress()
-   (standalone insertion AND merge-into-tail).
+   (new summaries are always standalone context anchors).
 2. The key is underscore-prefixed so the chat-completions wire sanitizer
    strips it — strict gateways (Fireworks, Mistral, Moonshot/Kimi,
    opencode-go) reject unknown message keys with "Extra inputs are not

@@ -51,7 +51,7 @@ from agent.message_sanitization import (
     _strip_images_from_messages,
     _strip_non_ascii,
 )
-from agent.message_semantics import mark_internal_scaffold
+from agent.message_semantics import mark_context_anchor, mark_internal_scaffold
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
     _estimate_tools_tokens_rough,
@@ -2105,7 +2105,7 @@ def run_conversation(
                                 _continue_content = _get_continuation_prompt(
                                     _is_partial_stream_stub, _dropped_tools
                                 )
-                                continue_msg = mark_internal_scaffold({
+                                continue_msg = mark_context_anchor({
                                     "role": "user",
                                     "content": _continue_content,
                                 }, "length_continuation")
@@ -4709,7 +4709,7 @@ def run_conversation(
                             and _last_msg.get("role") == "assistant"
                         )
                         if not _already_nudged and _last_is_assistant:
-                            messages.append(mark_internal_scaffold({
+                            messages.append(mark_context_anchor({
                                 "role": "user",
                                 "content": _CODEX_INCOMPLETE_NUDGE,
                             }, "codex_incomplete_nudge"))
@@ -5508,14 +5508,13 @@ def run_conversation(
                     )
                 ):
                     codex_ack_continuations += 1
-                    interim_msg = mark_internal_scaffold(
-                        agent._build_assistant_message(assistant_message, "incomplete"),
-                        "intent_ack_continuation",
+                    interim_msg = agent._build_assistant_message(
+                        assistant_message, "incomplete"
                     )
                     messages.append(interim_msg)
                     agent._emit_interim_assistant_message(interim_msg)
 
-                    continue_msg = mark_internal_scaffold({
+                    continue_msg = mark_context_anchor({
                         "role": "user",
                         "content": (
                             "[System: Continue now. Execute the required tool calls and only "
@@ -5580,14 +5579,8 @@ def run_conversation(
                         getattr(agent, "_verification_stop_nudges", 0) + 1
                     )
                     final_msg["finish_reason"] = "verification_required"
-                    # This candidate exists only to drive the verification
-                    # continuation. Keep its original content in model memory,
-                    # but do not persist or emit it as a visible answer.
-                    mark_internal_scaffold(
-                        final_msg,
-                        "verification_stop",
-                        legacy_flag="_verification_stop_synthetic",
-                    )
+                    # The candidate is real assistant content. Only the
+                    # synthetic user nudge below is internal scaffold.
                     agent._emit_interim_assistant_message(final_msg)
                     messages.append(final_msg)
                     try:
@@ -5653,11 +5646,8 @@ def run_conversation(
                 if _verify_nudge2:
                     agent._pre_verify_nudges = _attempt + 1
                     final_msg["finish_reason"] = "verify_hook_continue"
-                    mark_internal_scaffold(
-                        final_msg,
-                        "pre_verify",
-                        legacy_flag="_pre_verify_synthetic",
-                    )
+                    # The candidate is real assistant content. Only the
+                    # synthetic user nudge below is internal scaffold.
                     agent._emit_interim_assistant_message(final_msg)
                     messages.append(final_msg)
                     try:

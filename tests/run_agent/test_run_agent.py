@@ -3870,6 +3870,19 @@ class TestHandleMaxIterations:
         assert len(result) > 0
         assert "summary" in result.lower()
 
+    def test_summary_request_is_a_durable_context_anchor(self, agent):
+        resp = _mock_response(content="Here is a summary of what I did.")
+        agent.client.chat.completions.create.return_value = resp
+        agent._cached_system_prompt = "You are helpful."
+        messages = [{"role": "user", "content": "do stuff"}]
+
+        agent._handle_max_iterations(messages, 60)
+
+        summary_request = messages[-2]
+        assert summary_request["role"] == "user"
+        assert summary_request["_hermes_message_class"] == "context_anchor"
+        assert summary_request["_hermes_scaffold_kind"] == "max_iteration_summary_request"
+
     def test_api_failure_returns_error(self, agent):
         agent.client.chat.completions.create.side_effect = Exception("API down")
         agent._cached_system_prompt = "You are helpful."
@@ -5080,6 +5093,14 @@ class TestRunConversation:
         assert result["completed"] is True
         assert result["api_calls"] == 2
         assert result["final_response"] == "Part 1 Part 2"
+
+        continuation = next(
+            message
+            for message in result["messages"]
+            if message.get("_hermes_scaffold_kind") == "length_continuation"
+        )
+        assert continuation["role"] == "user"
+        assert continuation["_hermes_message_class"] == "context_anchor"
 
         second_call_messages = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
         assert second_call_messages[-1]["role"] == "user"

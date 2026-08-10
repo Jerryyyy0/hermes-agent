@@ -11,6 +11,8 @@ mergeAdjacentUserMessages in src/utils/messages.ts). See #16823 for the
 backstory on why the alternative — fabricating "." stub text — was rejected.
 """
 
+import pytest
+
 from run_agent import AIAgent
 
 
@@ -191,6 +193,38 @@ class TestDropThinkingOnlyAndMergeUsers:
         )
         assert canonical_messages == [weather_request, presentation_request]
 
+    def test_context_anchor_then_real_user_merges_only_in_provider_copy(self):
+        """A durable summary anchor is an explicit canonical-only exception."""
+        canonical_messages = [
+            {"role": "assistant", "content": "previous answer"},
+            {
+                "role": "user",
+                "content": "[CONTEXT COMPACTION — REFERENCE ONLY]\nsummary",
+                "_hermes_message_class": "context_anchor",
+                "_hermes_scaffold_kind": "compaction_summary",
+            },
+            {
+                "role": "user",
+                "content": "continue with the real request",
+                "_turn_key": "turn:real",
+            },
+        ]
+
+        provider_messages = AIAgent._drop_thinking_only_and_merge_users(
+            canonical_messages
+        )
+
+        assert [message["role"] for message in provider_messages] == [
+            "assistant",
+            "user",
+        ]
+        assert provider_messages[-1]["content"] == (
+            "[CONTEXT COMPACTION — REFERENCE ONLY]\nsummary\n\n"
+            "continue with the real request"
+        )
+        assert canonical_messages[1]["_hermes_message_class"] == "context_anchor"
+        assert canonical_messages[2]["_turn_key"] == "turn:real"
+
     def test_drops_thinking_only_between_user_messages_and_merges(self):
         msgs = [
             {"role": "user", "content": "help me with X"},
@@ -314,6 +348,27 @@ class TestDropThinkingOnlyAndMergeUsers:
             {"type": "text", "text": "plain text"},
             {"type": "text", "text": "block text"},
         ]
+
+    def test_merge_treats_none_user_content_as_empty(self):
+        first = {"role": "user", "content": None}
+        second = {"role": "user", "content": "real request"}
+        third = {"role": "user", "content": None}
+
+        out = AIAgent._drop_thinking_only_and_merge_users([first, second, third])
+
+        assert out == [{"role": "user", "content": "real request"}]
+        assert first["content"] is None
+        assert second["content"] == "real request"
+        assert third["content"] is None
+
+    def test_merge_rejects_unsupported_user_content_type(self):
+        messages = [
+            {"role": "user", "content": {"unexpected": "shape"}},
+            {"role": "user", "content": "real request"},
+        ]
+
+        with pytest.raises(TypeError, match="Unsupported adjacent user content"):
+            AIAgent._drop_thinking_only_and_merge_users(messages)
 
     def test_system_messages_ignored_by_pass(self):
         msgs = [
