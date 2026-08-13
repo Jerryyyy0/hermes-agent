@@ -1388,6 +1388,12 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     updates["workdir"] = _normalize_workdir(_wd)
 
             previous_inference_axes = _normalized_inference_axes(job)
+            previous_schedule = job.get("schedule")
+            previous_schedule_kind = (
+                previous_schedule.get("kind")
+                if isinstance(previous_schedule, dict)
+                else None
+            )
             updated = _apply_skill_fields({**job, **updates})
             schedule_changed = "schedule" in updates
             inference_fields_changed = bool(
@@ -1411,6 +1417,15 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     "schedule_display",
                     updated_schedule.get("display", updated.get("schedule_display")),
                 )
+                # One-shot schedules implicitly receive a single-run limit at
+                # creation time. That limit is derived from the old schedule,
+                # not an intended limit for a newly recurring job.
+                if (
+                    previous_schedule_kind == "once"
+                    and updated_schedule.get("kind") in {"interval", "cron"}
+                    and "repeat" not in updates
+                ):
+                    updated["repeat"] = {"times": None, "completed": 0}
                 if updated.get("state") != "paused":
                     updated_next_run = compute_next_run(updated_schedule)
                     # Same guard as create_job: an UPDATE that sets a one-shot
