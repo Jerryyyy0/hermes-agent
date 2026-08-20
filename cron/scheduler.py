@@ -2687,6 +2687,76 @@ def _cron_attempt_summary(kind: str, provider: str, model: str, error: str | Non
     return f"- {kind}: provider={provider or 'default'}, model={model or 'default'}; {status}"
 
 
+def _prepare_v1_execution_workspace(job: dict) -> tuple[str, str, str] | None:
+    """Allocate a V1 execution root before any cron work begins.
+
+    Jobs without a policy are legacy and intentionally return ``None`` here.
+    The returned tuple is ``(session_id, cwd, strategy)``; callers must use the
+    same cwd for SessionDB, scripts and Agent terminal context.
+    """
+    from cron.execution_workspace import (
+        allocate_execution_workspace,
+        new_cron_session_id,
+        workspace_policy_for_job,
+    )
+
+    policy = workspace_policy_for_job(job)
+    if policy is None:
+        return None
+    job_id = str(job.get("id") or "").strip()
+    if not job_id:
+        raise ValueError("cron job has no ID")
+    session_id = str(job.get("_cron_session_id") or "").strip() or new_cron_session_id(job_id, now=_hermes_now())
+    workspace = allocate_execution_workspace(policy, job, session_id)
+    job["_cron_session_id"] = session_id
+    job["_cron_execution_workspace"] = str(workspace.root)
+    job["_cron_workspace_strategy"] = workspace.strategy
+    if workspace.repo_root is not None:
+        job["_cron_worktree_repo_root"] = str(workspace.repo_root)
+    if workspace.namespace_base is not None:
+        job["_cron_workspace_namespace_base"] = str(workspace.namespace_base)
+    # This object is an execution copy. Never write this dynamic root back to
+    # jobs.json; ``workdir`` is merely the existing scheduler hand-off field.
+    job["workdir"] = str(workspace.root)
+    return session_id, str(workspace.root), workspace.strategy
+
+
+def _open_v1_no_agent_session(job: dict, session_id: str, cwd: str):
+    """Create the durable state.db row required before a V1 script runs."""
+    from hermes_state import SessionDB
+
+    session_db = SessionDB()
+    session_db.ensure_session(
+        session_id,
+        source="cron",
+        model=str(job.get("model") or "").strip() or None,
+        cwd=cwd,
+    )
+    return session_db
+
+
+def _finish_v1_no_agent_session(session_db, job: dict, session_id: str, message: str, *, ok: bool) -> None:
+    """Persist a script execution outcome without changing legacy behavior."""
+    if session_db is None:
+        return
+    try:
+        session_db.append_message(
+            session_id,
+            "user",
+            str(job.get("prompt") or job.get("name") or "Cron script execution"),
+            timestamp=_hermes_now().timestamp(),
+        )
+        session_db.append_message(
+            session_id,
+            "assistant",
+            str(message or ""),
+            timestamp=_hermes_now().timestamp(),
+        )
+        session_db.end_session(session_id, "cron_complete" if ok else "cron_error")
+    except Exception as exc:
+        logger.debug("Job '%s': failed to persist V1 script result: %s", job.get("id", "?"), exc)
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None
 ) -> tuple[bool, str, str, Optional[str]]:
@@ -2709,6 +2779,13 @@ def run_job(
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
+    try:
+        v1_workspace = _prepare_v1_execution_workspace(job)
+    except Exception as exc:
+        error = f"Cron workspace allocation failed: {exc}"
+        logger.error("Job '%s': %s", job_id, error)
+        return False, "", "", error
+
     # ---------------------------------------------------------------
     # no_agent short-circuit — the script IS the job, no LLM involvement.
     # ---------------------------------------------------------------
@@ -2728,10 +2805,21 @@ def run_job(
     #                               the whole point of no_agent is that there
     #                               is no agent to wake
     if job.get("no_agent"):
+        session_db = None
+        session_id = None
+        if v1_workspace is not None:
+            session_id, cwd, _strategy = v1_workspace
+            try:
+                session_db = _open_v1_no_agent_session(job, session_id, cwd)
+            except Exception as exc:
+                error = f"Cron session persistence failed: {exc}"
+                logger.error("Job '%s': %s", job_id, error)
+                return False, "", "", error
         script_path = job.get("script")
         if not script_path:
             err = "no_agent=True but no script is set for this job"
             logger.error("Job '%s': %s", job_id, err)
+            _finish_v1_no_agent_session(session_db, job, session_id, err, ok=False)
             return False, "", "", err
 
         # Apply workdir if configured — lets scripts use predictable relative
@@ -2774,6 +2862,7 @@ def run_job(
                 f"**Status:** script failed\n\n"
                 f"{output}\n"
             )
+            _finish_v1_no_agent_session(session_db, job, session_id, alert, ok=False)
             return False, doc, alert, output
 
         # Honour the wakeAgent gate as a silent signal — `wakeAgent: false`
@@ -2789,6 +2878,7 @@ def run_job(
                 f"**Mode:** no_agent (script)\n"
                 f"**Status:** silent (wakeAgent=false)\n"
             )
+            _finish_v1_no_agent_session(session_db, job, session_id, "Cron script completed without output.", ok=True)
             return True, silent_doc, SILENT_MARKER, None
 
         if not output.strip():
@@ -2800,6 +2890,7 @@ def run_job(
                 f"**Mode:** no_agent (script)\n"
                 f"**Status:** silent (empty output)\n"
             )
+            _finish_v1_no_agent_session(session_db, job, session_id, "Cron script completed without output.", ok=True)
             return True, silent_doc, SILENT_MARKER, None
 
         doc = (
@@ -2810,6 +2901,7 @@ def run_job(
             f"---\n\n"
             f"{output}\n"
         )
+        _finish_v1_no_agent_session(session_db, job, session_id, output, ok=True)
         return True, doc, output, None
 
     # ---------------------------------------------------------------
@@ -2819,13 +2911,12 @@ def run_job(
     # construction costs.
     # ---------------------------------------------------------------
     from run_agent import AIAgent
+    from cron.execution_workspace import new_cron_session_id
 
     # Allocate the durable execution identity before any LLM setup can fail.
     # A failed cron execution is a completed conversation, even if provider
     # resolution or prompt assembly prevents AIAgent from being constructed.
-    _cron_session_id = str(job.get("_cron_session_id") or "").strip() or (
-        f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
-    )
+    _cron_session_id = str(job.get("_cron_session_id") or "").strip() or new_cron_session_id(job_id, now=_hermes_now())
     job["_cron_session_id"] = _cron_session_id
     _cron_session_failed = False
     _cron_session_owner = not bool(job.get("_cron_session_continuation"))
@@ -2900,6 +2991,7 @@ def run_job(
         logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
 
     _cron_session_started_at = _hermes_now().timestamp()
+    _session_persisted = False
     if _session_db is not None:
         try:
             _session_db.ensure_session(
@@ -2908,8 +3000,14 @@ def run_job(
                 model=str(job.get("model") or "").strip() or None,
                 cwd=str(job.get("workdir") or "").strip() or None,
             )
+            _session_persisted = True
         except Exception as exc:
             logger.debug("Job '%s': failed to pre-create cron session: %s", job_id, exc)
+
+    if v1_workspace is not None and not _session_persisted:
+        error = "Cron session persistence failed; refusing to run in an unverified workspace"
+        logger.error("Job '%s': %s", job_id, error)
+        return False, "", "", error
 
     def _persist_pre_agent_failure(error: str, prompt_text: str | None = None) -> None:
         """Persist setup failures that occur before AIAgent owns the transcript."""
