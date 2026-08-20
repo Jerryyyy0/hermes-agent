@@ -112,7 +112,20 @@ def workspace_policy_for_job(job: dict[str, Any]) -> WorkspacePolicy | None:
 
 
 def _profile_component(job: dict[str, Any]) -> str:
-    candidate = str((job or {}).get("profile") or "default").strip().lower() or "default"
+    candidate = str((job or {}).get("profile") or "").strip().lower()
+    if not candidate:
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+
+            active_profile = str(get_active_profile_name() or "").strip().lower()
+        except Exception:
+            active_profile = ""
+        # ``custom`` means HERMES_HOME cannot be mapped to a named Profile;
+        # retain the stable default namespace instead of creating one named
+        # after an implementation detail.
+        if active_profile and active_profile != "custom":
+            candidate = active_profile
+    candidate = candidate or "default"
     if not _SAFE_COMPONENT.fullmatch(candidate):
         raise WorkspacePolicyError("cron profile contains unsafe path characters")
     return candidate

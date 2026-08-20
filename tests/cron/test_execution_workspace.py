@@ -92,6 +92,29 @@ def test_managed_policy_allocates_one_root_per_session(cron_home):
     assert first.root.parent == second.root.parent
 
 
+def test_managed_policy_uses_active_profile_when_job_profile_is_empty(cron_home, monkeypatch):
+    from cron.execution_workspace import allocate_execution_workspace, workspace_policy_for_job
+    import hermes_cli.profiles as profiles
+
+    workspace = cron_home.parent / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "abc")
+    job = {
+        "id": "job000000001",
+        "workspace_policy": {
+            "version": 1,
+            "strategy": "managed",
+            "base_workspace": str(workspace),
+        },
+    }
+
+    execution = allocate_execution_workspace(
+        workspace_policy_for_job(job), job, "cron_job000000001_20260820_171244"
+    )
+
+    assert execution.root.parent.name == "abc"
+
+
 def test_new_cron_session_id_is_unique_within_same_second():
     from cron.execution_workspace import new_cron_session_id
 
