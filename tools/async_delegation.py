@@ -43,7 +43,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from hermes_constants import get_hermes_home
 from tools.daemon_pool import DaemonThreadPoolExecutor
@@ -926,6 +926,46 @@ def interrupt_for_session(
             count, reason,
         )
     return count
+
+
+def interrupt_delegations(delegation_ids: Iterable[str], reason: str = "explicit_cancel") -> int:
+    """Signal only the supplied delegation batches to stop.
+
+    The interrupt callbacks are independent event signals. Run them in daemon
+    threads so a WebUI cancellation request is not held up by one slow child;
+    normal completion events still settle each batch through the existing queue.
+    """
+    wanted = {str(item or "").strip() for item in delegation_ids if str(item or "").strip()}
+    if not wanted:
+        return 0
+    with _records_lock:
+        targets = [
+            dict(record)
+            for delegation_id, record in _records.items()
+            if delegation_id in wanted and record.get("status") == "running"
+        ]
+
+    def _interrupt(record: Dict[str, Any]) -> None:
+        fn = record.get("interrupt_fn")
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                logger.debug(
+                    "interrupt_delegations: %s interrupt failed: %s",
+                    record.get("delegation_id"), exc,
+                )
+
+    for record in targets:
+        threading.Thread(
+            target=_interrupt,
+            args=(record,),
+            name=f"hermes-async-cancel-{str(record.get('delegation_id') or '')[:8]}",
+            daemon=True,
+        ).start()
+    if targets:
+        logger.info("Requested interruption for %d async delegation(s) (%s)", len(targets), reason)
+    return len(targets)
 
 
 def _reset_for_tests() -> None:
