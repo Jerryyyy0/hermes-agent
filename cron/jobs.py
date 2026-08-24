@@ -1116,6 +1116,7 @@ def create_job(
     context_from: Optional[Union[str, List[str]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     workdir: Optional[str] = None,
+    workspace_policy: Optional[Dict[str, Any]] = None,
     no_agent: bool = False,
     attach_to_session: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -1158,6 +1159,9 @@ def create_job(
                 With ``no_agent=True``, ``workdir`` is still applied as the
                 script's cwd so relative paths inside the script behave
                 predictably.
+        workspace_policy: Versioned execution workspace policy. New jobs save
+                a managed policy when omitted; existing jobs without this field
+                remain legacy when updated.
         no_agent: When True, skip the agent entirely — run ``script`` on schedule
                 and deliver its stdout directly. Empty stdout = silent (no
                 delivery). Requires ``script`` to be set. Ideal for classic
@@ -1192,6 +1196,11 @@ def create_job(
     normalized_toolsets = [str(t).strip() for t in enabled_toolsets if str(t).strip()] if enabled_toolsets else None
     normalized_toolsets = normalized_toolsets or None
     normalized_workdir = _normalize_workdir(workdir)
+    from cron.execution_workspace import normalize_workspace_policy
+    normalized_workspace_policy = normalize_workspace_policy(
+        workspace_policy,
+        create_default=True,
+    )
     normalized_no_agent = bool(no_agent)
     normalized_attach = attach_to_session if isinstance(attach_to_session, bool) else None
 
@@ -1283,6 +1292,7 @@ def create_job(
         "origin": origin,  # Tracks where job was created for "origin" delivery
         "enabled_toolsets": normalized_toolsets,
         "workdir": normalized_workdir,
+        "workspace_policy": normalized_workspace_policy.as_dict(),
     }
     # Only persist attach_to_session when explicitly set, so existing jobs and
     # the common case stay byte-identical (absent key => fall back to the
@@ -1387,7 +1397,21 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                 else:
                     updates["workdir"] = _normalize_workdir(_wd)
 
+            if "workspace_policy" in updates:
+                from cron.execution_workspace import normalize_workspace_policy
+
+                raw_policy = updates["workspace_policy"]
+                if raw_policy is None:
+                    raise ValueError("workspace_policy cannot be removed; create a legacy job only before migration")
+                updates["workspace_policy"] = normalize_workspace_policy(raw_policy).as_dict()
+
             previous_inference_axes = _normalized_inference_axes(job)
+            previous_schedule = job.get("schedule")
+            previous_schedule_kind = (
+                previous_schedule.get("kind")
+                if isinstance(previous_schedule, dict)
+                else None
+            )
             updated = _apply_skill_fields({**job, **updates})
             schedule_changed = "schedule" in updates
             inference_fields_changed = bool(
@@ -1411,6 +1435,15 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     "schedule_display",
                     updated_schedule.get("display", updated.get("schedule_display")),
                 )
+                # One-shot schedules implicitly receive a single-run limit at
+                # creation time. That limit is derived from the old schedule,
+                # not an intended limit for a newly recurring job.
+                if (
+                    previous_schedule_kind == "once"
+                    and updated_schedule.get("kind") in {"interval", "cron"}
+                    and "repeat" not in updates
+                ):
+                    updated["repeat"] = {"times": None, "completed": 0}
                 if updated.get("state") != "paused":
                     updated_next_run = compute_next_run(updated_schedule)
                     # Same guard as create_job: an UPDATE that sets a one-shot

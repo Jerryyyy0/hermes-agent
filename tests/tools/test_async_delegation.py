@@ -92,6 +92,43 @@ def test_dispatch_returns_immediately_without_blocking():
     gate.set()
 
 
+def test_interrupt_delegations_targets_only_requested_running_batches(monkeypatch):
+    interrupted = []
+    with ad._records_lock:
+        ad._records.update(
+            {
+                "deleg-target": {
+                    "delegation_id": "deleg-target",
+                    "status": "running",
+                    "interrupt_fn": lambda: interrupted.append("target"),
+                },
+                "deleg-other": {
+                    "delegation_id": "deleg-other",
+                    "status": "running",
+                    "interrupt_fn": lambda: interrupted.append("other"),
+                },
+                "deleg-finished": {
+                    "delegation_id": "deleg-finished",
+                    "status": "completed",
+                    "interrupt_fn": lambda: interrupted.append("finished"),
+                },
+            }
+        )
+
+    class _Thread:
+        def __init__(self, *, target, args, **_kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(ad.threading, "Thread", _Thread)
+
+    assert ad.interrupt_delegations(["deleg-target", "deleg-finished"]) == 1
+    assert interrupted == ["target"]
+
+
 def test_async_executor_workers_are_daemon_threads():
     gate = threading.Event()
 
@@ -871,5 +908,4 @@ def test_gateway_cli_origin_event_left_unrouted():
     evt = _make_async_evt(session_key="")
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
-
 

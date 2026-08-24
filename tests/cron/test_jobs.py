@@ -375,6 +375,47 @@ class TestUpdateJob:
         assert fetched["schedule"]["minutes"] == 120
         assert fetched["schedule_display"] == "every 120m"
 
+    def test_update_oneshot_to_interval_clears_implicit_repeat_limit(self, tmp_cron_dir, monkeypatch):
+        """A recurring schedule must not inherit a one-shot's automatic limit."""
+        now = datetime(2026, 7, 6, 12, 0, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+        job = create_job(
+            prompt="Reminder",
+            schedule=(now + timedelta(hours=1)).isoformat(),
+            deliver="local",
+        )
+        assert job["schedule"]["kind"] == "once"
+        assert job["repeat"] == {"times": 1, "completed": 0}
+
+        updated = update_job(job["id"], {"schedule": "every 3m"})
+
+        assert updated is not None
+        assert updated["schedule"]["kind"] == "interval"
+        assert updated["repeat"] == {"times": None, "completed": 0}
+        assert updated["state"] == "scheduled"
+        assert datetime.fromisoformat(updated["next_run_at"]) > now
+
+        mark_job_run(job["id"], success=True)
+        assert get_job(job["id"])["state"] == "scheduled"
+
+    def test_update_oneshot_to_interval_keeps_explicit_repeat(self, tmp_cron_dir, monkeypatch):
+        """An explicit repeat in the same edit overrides the schedule-derived default."""
+        now = datetime(2026, 7, 6, 12, 0, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+        job = create_job(
+            prompt="Reminder",
+            schedule=(now + timedelta(hours=1)).isoformat(),
+            deliver="local",
+        )
+
+        updated = update_job(
+            job["id"],
+            {"schedule": "every 3m", "repeat": {"times": 3, "completed": 0}},
+        )
+
+        assert updated is not None
+        assert updated["repeat"] == {"times": 3, "completed": 0}
+
     def test_update_to_past_oneshot_rejected(self, tmp_cron_dir, monkeypatch):
         """Updating a job's schedule to a one-shot >ONESHOT_GRACE_SECONDS in the
         past must raise ValueError — otherwise the ghost-job bug (#59395) re-enters
