@@ -2335,7 +2335,48 @@ def _parse_wake_gate(script_output: str) -> bool:
     return gate.get("wakeAgent", True) is not False
 
 
-def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
+def _cron_workspace_instruction(
+    execution_session_id: str | None,
+    execution_workspace: str | None,
+) -> str:
+    if not execution_session_id or not execution_workspace:
+        return ""
+    return (
+        "\n\n## Cron execution context\n"
+        f"Session: {execution_session_id}\n"
+        f"Default workspace: {execution_workspace}\n"
+        "Resolve relative output paths against this default workspace.\n"
+        "If the stored task explicitly specifies another absolute or stable "
+        "project path, follow it unchanged.\n"
+    )
+
+
+def _prepare_cron_user_prompt(
+    prompt: str,
+    *,
+    execution_session_id: str | None = None,
+    execution_workspace: str | None = None,
+) -> str:
+    """Bind optional Cron runtime tokens without changing the stored prompt."""
+    prepared = str(prompt or "")
+    if execution_session_id and execution_workspace:
+        prepared = (
+            prepared
+            .replace("{{cron.session_id}}", str(execution_session_id))
+            .replace("{{cron.workspace}}", str(execution_workspace))
+        )
+        prepared += _cron_workspace_instruction(
+            str(execution_session_id), str(execution_workspace)
+        )
+    return prepared
+
+
+def _build_job_prompt(
+    job: dict,
+    prerun_script: Optional[tuple] = None,
+    *,
+    prepared_user_prompt: str | None = None,
+) -> str:
     """Build the effective prompt for a cron job, optionally loading one or more skills first.
 
     Args:
@@ -2346,7 +2387,13 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
             result is used for prompt injection. When omitted, the script
             (if any) runs inline as before.
     """
-    user_prompt = str(job.get("prompt") or "")
+    if prepared_user_prompt is None:
+        prepared_user_prompt = job.get("_cron_prepared_user_prompt")
+    user_prompt = (
+        str(prepared_user_prompt)
+        if prepared_user_prompt is not None
+        else str(job.get("prompt") or "")
+    )
     prompt = user_prompt
     skills = job.get("skills")
     # True when runtime-collected DATA (script stdout, upstream-job output)
@@ -2916,10 +2963,15 @@ def run_job(
     # Allocate the durable execution identity before any LLM setup can fail.
     # A failed cron execution is a completed conversation, even if provider
     # resolution or prompt assembly prevents AIAgent from being constructed.
-    _cron_session_id = str(job.get("_cron_session_id") or "").strip() or new_cron_session_id(job_id, now=_hermes_now())
+    if v1_workspace is not None:
+        _cron_session_id, _job_workdir, _workspace_strategy = v1_workspace
+    else:
+        _cron_session_id = str(job.get("_cron_session_id") or "").strip() or new_cron_session_id(job_id, now=_hermes_now())
+        _job_workdir = (job.get("workdir") or "").strip() or None
     job["_cron_session_id"] = _cron_session_id
     _cron_session_failed = False
     _cron_session_owner = not bool(job.get("_cron_session_continuation"))
+    _cron_session_ended = False
     _cron_session_prompt_written = False
     _cron_attempts = list(job.get("_cron_attempts") or [])
 
@@ -3034,6 +3086,23 @@ def run_job(
         except Exception as exc:
             logger.debug("Job '%s': failed to persist cron failure: %s", job_id, exc)
 
+    def _finish_pre_agent_silent() -> None:
+        """Close a V1 execution that intentionally skips the agent loop."""
+        nonlocal _cron_session_ended
+        if _session_db is None:
+            return
+        try:
+            if _cron_session_owner and not _cron_session_ended:
+                _session_db.end_session(_cron_session_id, "cron_complete")
+                _cron_session_ended = True
+        except Exception as exc:
+            logger.debug("Job '%s': failed to end silent cron session: %s", job_id, exc)
+        finally:
+            try:
+                _session_db.close()
+            except Exception as exc:
+                logger.debug("Job '%s': failed to close silent cron session store: %s", job_id, exc)
+
     # Wake-gate: if this job has a pre-check script, run it BEFORE building
     # the prompt so a ``{"wakeAgent": false}`` response can short-circuit
     # the whole agent run. We pass the result into _build_job_prompt so
@@ -3054,10 +3123,24 @@ def run_job(
                 f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                 "Script gate returned `wakeAgent=false` — agent skipped.\n"
             )
+            _finish_pre_agent_silent()
             return True, silent_doc, SILENT_MARKER, None
 
+    prepared_user_prompt = _prepare_cron_user_prompt(
+        str(job.get("prompt") or ""),
+        execution_session_id=_cron_session_id if v1_workspace is not None else None,
+        execution_workspace=_job_workdir if v1_workspace is not None else None,
+    )
+    # Keep the historical _build_job_prompt(job, prerun_script) call shape so
+    # integrations/tests that replace that helper remain compatible. This key
+    # lives only on the in-memory execution copy and is removed immediately
+    # after prompt assembly; jobs.json is never changed.
+    job["_cron_prepared_user_prompt"] = prepared_user_prompt
     try:
-        prompt = _build_job_prompt(job, prerun_script=prerun_script)
+        prompt = _build_job_prompt(
+            job,
+            prerun_script=prerun_script,
+        )
     except CronPromptInjectionBlocked as block_exc:
         # Assembled prompt (user prompt + loaded skill content) tripped the
         # injection scanner. Refuse to run the agent this tick and surface
@@ -3082,8 +3165,11 @@ def run_job(
         )
         _persist_pre_agent_failure(str(block_exc), str(job.get("prompt") or ""))
         return False, blocked_doc, "", str(block_exc)
+    finally:
+        job.pop("_cron_prepared_user_prompt", None)
     if prompt is None:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
+        _finish_pre_agent_silent()
         return True, "", SILENT_MARKER, None
     origin = _resolve_origin(job)
 
@@ -3846,13 +3932,15 @@ def run_job(
                             break
                     except (Exception, KeyboardInterrupt):
                         continue
-            try:
-                _session_db.end_session(
-                    _cron_session_id,
-                    "cron_error" if _cron_session_failed else "cron_complete",
-                )
-            except (Exception, KeyboardInterrupt) as e:
-                logger.debug("Job '%s': failed to end session: %s", job_id, e)
+            if not _cron_session_ended:
+                try:
+                    _session_db.end_session(
+                        _cron_session_id,
+                        "cron_error" if _cron_session_failed else "cron_complete",
+                    )
+                    _cron_session_ended = True
+                except (Exception, KeyboardInterrupt) as e:
+                    logger.debug("Job '%s': failed to end session: %s", job_id, e)
             try:
                 _session_db.close()
             except (Exception, KeyboardInterrupt) as e:
