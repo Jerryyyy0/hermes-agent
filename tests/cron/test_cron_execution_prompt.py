@@ -13,7 +13,7 @@ def test_prepare_cron_user_prompt_renders_current_execution_tokens_only():
     )
 
     assert "/tmp/cron-current/cron_current/report.md" in prepared
-    assert "Default workspace: /tmp/cron-current" in prepared
+    assert "## Cron execution" not in prepared
     assert "{{cron.workspace}}" not in prepared
     assert "{{cron.session_id}}" not in prepared
 
@@ -29,7 +29,7 @@ def test_prepare_cron_user_prompt_preserves_explicit_absolute_path():
     )
 
     assert stored_path in prepared
-    assert "Default workspace: /tmp/cron-current" in prepared
+    assert "## Cron execution" not in prepared
 
 
 def test_prepare_cron_user_prompt_does_not_bind_legacy_job_tokens():
@@ -56,7 +56,7 @@ def test_build_job_prompt_uses_prepared_prompt_without_mutating_job():
     )
 
     assert "/workspace/sessions/old-session/report.md" in assembled
-    assert "Default workspace: /tmp/cron-current" in assembled
+    assert "## Cron execution" not in assembled
     assert job["prompt"] == "stored prompt"
 
 

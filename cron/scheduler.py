@@ -2336,18 +2336,16 @@ def _parse_wake_gate(script_output: str) -> bool:
 
 
 def _cron_workspace_instruction(
-    execution_session_id: str | None,
     execution_workspace: str | None,
 ) -> str:
-    if not execution_session_id or not execution_workspace:
+    if not execution_workspace:
         return ""
     return (
-        "\n\n## Cron execution context\n"
-        f"Session: {execution_session_id}\n"
+        "\n\n## Cron execution\n"
         f"Default workspace: {execution_workspace}\n"
-        "Resolve relative output paths against this default workspace.\n"
-        "If the stored task explicitly specifies another absolute or stable "
-        "project path, follow it unchanged.\n"
+        "Resolve relative output paths against this workspace.\n"
+        "Honor any explicit absolute or stable project path in the task "
+        "unchanged.\n"
     )
 
 
@@ -2364,9 +2362,6 @@ def _prepare_cron_user_prompt(
             prepared
             .replace("{{cron.session_id}}", str(execution_session_id))
             .replace("{{cron.workspace}}", str(execution_workspace))
-        )
-        prepared += _cron_workspace_instruction(
-            str(execution_session_id), str(execution_workspace)
         )
     return prepared
 
@@ -3251,7 +3246,11 @@ def run_job(
     # file / code-exec commands in the wrong directory.  For workdir-less jobs
     # we leave TERMINAL_CWD untouched — preserves the original behaviour
     # (skip_context_files=True, tools use whatever cwd the scheduler has).
-    _job_workdir = (job.get("workdir") or "").strip() or None
+    # V1's canonical workspace comes from the execution tuple above. Do not
+    # replace it with the persisted compatibility field, which may be absent
+    # or stale on the in-memory job copy.
+    if v1_workspace is None:
+        _job_workdir = (job.get("workdir") or "").strip() or None
     if _job_workdir and not Path(_job_workdir).is_dir():
         # Directory was removed between create-time validation and now.  Log
         # and drop back to old behaviour rather than crashing the job.
@@ -3558,6 +3557,9 @@ def run_job(
             enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
             disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
             quiet_mode=True,
+            ephemeral_system_prompt=_cron_workspace_instruction(
+                _job_workdir if v1_workspace is not None else None,
+            ),
             # Cron jobs should always inherit the user's SOUL.md identity from
             # HERMES_HOME. When a workdir is configured, also inject project
             # context files (AGENTS.md / CLAUDE.md / .cursorrules) from there.
